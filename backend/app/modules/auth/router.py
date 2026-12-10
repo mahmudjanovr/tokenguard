@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import get_db
+from app.core.network import resolve_client_ip
 from app.core.redis import CacheBackend
 from app.core.security import create_access_token
 from app.db.models import User
@@ -34,12 +35,7 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 
 
 def _client_ip(request: Request) -> str | None:
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        first_ip = forwarded.split(",")[0].strip()
-        if first_ip:
-            return first_ip
-    return request.client.host if request.client is not None else None
+    return resolve_client_ip(request)
 
 
 @router.post(

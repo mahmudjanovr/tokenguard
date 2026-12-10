@@ -11,6 +11,7 @@ from starlette.responses import Response
 
 from app.core.config import settings
 from app.core.logging import log_http_request
+from app.core.network import resolve_client_ip
 
 _API_CSP = "default-src 'none'; frame-ancestors 'none'"
 _DOCS_PATHS = ("/docs", "/redoc", "/openapi.json")
@@ -23,15 +24,6 @@ def _resolve_request_id(raw: str | None) -> str:
         if _SAFE_REQUEST_ID_RE.match(candidate):
             return candidate
     return str(uuid.uuid4())
-
-
-def _extract_client_ip(request: Request) -> str | None:
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        first_ip = forwarded.split(",")[0].strip()
-        if first_ip:
-            return first_ip
-    return request.client.host if request.client is not None else None
 
 
 class RequestObservabilityMiddleware(BaseHTTPMiddleware):
@@ -59,7 +51,7 @@ class RequestObservabilityMiddleware(BaseHTTPMiddleware):
                 path=request.url.path,
                 status_code=status_code,
                 duration_ms=duration_ms,
-                client_ip=_extract_client_ip(request),
+                client_ip=resolve_client_ip(request),
             )
 
 

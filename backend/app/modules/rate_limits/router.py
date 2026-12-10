@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
+from app.core.network import resolve_client_ip
 from app.db.models import RateLimitRule, User
 from app.modules.auth.dependencies import get_current_user
 from app.modules.rate_limits.schemas import (
@@ -29,7 +30,7 @@ router = APIRouter(prefix="/rate-limits", tags=["rate-limits"])
 
 
 def _client_ip(request: Request) -> str | None:
-    return request.client.host if request.client is not None else None
+    return resolve_client_ip(request)
 
 
 @router.post(

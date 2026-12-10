@@ -39,12 +39,13 @@
 - `DATABASE_URL` (PostgreSQL 16/18 or Neon; Neon `sslmode=require&channel_binding=require` normalized automatically)
 - `CACHE_BACKEND=redis` and `REDIS_URL`
 - `BACKEND_CORS_ORIGINS` (explicit HTTPS frontend origin(s), no `*`)
+- `TRUSTED_PROXIES` (explicit comma-separated or JSON list of reverse-proxy IPs/CIDRs, e.g., `10.0.0.0/8,172.16.0.0/12`; empty by default so `X-Forwarded-For` is never trusted unless the immediate peer IP is in `TRUSTED_PROXIES`)
 - `NEXT_PUBLIC_API_BASE_URL` (build-time public HTTPS backend API URL for frontend)
 
 ### Release Sequence
 1. Run `alembic upgrade head` against PostgreSQL before starting new backend containers.
 2. Bootstrap the initial admin (`python -m app.cli bootstrap-admin --email ...`) and optionally seed official pricing (`python -m app.cli seed-pricing --file ... --actor-email ...`).
-3. Deploy behind a TLS-terminating reverse proxy forwarding `X-Forwarded-For` and `X-Request-ID`.
+3. Deploy behind a TLS-terminating reverse proxy and set `TRUSTED_PROXIES` to the proxy's exact IP/CIDR range so `X-Forwarded-For` is walked right-to-left safely.
 
 ---
 
@@ -53,5 +54,4 @@
 | Priority | Item | Notes |
 | --- | --- | --- |
 | **Low / Post-1.0** | **JWT Revocation & Refresh Rotation** | Access tokens carry `jti` but have no server-side denylist or refresh flow; keep `ACCESS_TOKEN_EXPIRE_MINUTES` short (default `60`). |
-| **Low / Post-1.0** | **Trusted Proxy IP Validation** | `_client_ip` trusts the leftmost `X-Forwarded-For` entry; ensure your reverse proxy overwrites/strips untrusted client `X-Forwarded-For` headers at the edge. |
 | **Low / Post-1.0** | **Streaming (SSE) & Ollama Adapter** | Gateway currently supports non-streaming completions across OpenAI, Gemini, Anthropic, and OpenRouter. |

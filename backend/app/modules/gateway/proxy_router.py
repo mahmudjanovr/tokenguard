@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
+from app.core.network import resolve_client_ip
 from app.core.redis import CacheBackend
 from app.modules.budgets.service import BudgetExceededError
 from app.modules.gateway.dependencies import (
@@ -25,7 +26,7 @@ router = APIRouter(prefix="/gateway", tags=["gateway"])
 
 
 def _client_ip(request: Request) -> str | None:
-    return request.client.host if request.client is not None else None
+    return resolve_client_ip(request)
 
 
 @router.post(

@@ -2,6 +2,7 @@
 
 import base64
 import binascii
+import ipaddress
 import json
 from functools import lru_cache
 from typing import Annotated, Literal
@@ -26,6 +27,7 @@ class Settings(BaseSettings):
     DEBUG: bool = False
     API_V1_PREFIX: str = "/api/v1"
     BACKEND_CORS_ORIGINS: Annotated[list[str], NoDecode] = ["http://localhost:3000"]
+    TRUSTED_PROXIES: Annotated[list[str], NoDecode] = []
 
     # Security
     SECRET_KEY: str = "change-me-in-production-use-a-long-random-secret"
@@ -61,6 +63,33 @@ class Settings(BaseSettings):
         if "*" in origins:
             raise ValueError("Wildcard '*' is not allowed in BACKEND_CORS_ORIGINS with credentials")
         return origins
+
+    @field_validator("TRUSTED_PROXIES", mode="before")
+    @classmethod
+    def parse_trusted_proxies(cls, value: str | list[str]) -> list[str]:
+        """Parse and validate trusted proxy IPs/CIDRs (empty by default)."""
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return []
+            if stripped.startswith("["):
+                parsed = json.loads(stripped)
+                if not isinstance(parsed, list):
+                    raise ValueError("TRUSTED_PROXIES JSON must be a list of strings")
+                entries = [str(item).strip() for item in parsed if str(item).strip()]
+            else:
+                entries = [item.strip() for item in stripped.split(",") if item.strip()]
+        else:
+            entries = [str(item).strip() for item in value if str(item).strip()]
+
+        validated: list[str] = []
+        for entry in entries:
+            try:
+                net = ipaddress.ip_network(entry, strict=False)
+            except ValueError as exc:
+                raise ValueError(f"Invalid TRUSTED_PROXIES entry: {entry}") from exc
+            validated.append(str(net))
+        return validated
 
     @model_validator(mode="after")
     def validate_production_security(self) -> "Settings":
