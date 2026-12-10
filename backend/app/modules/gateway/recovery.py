@@ -50,6 +50,20 @@ class GatewayReconciliationReport:
 
 
 @dataclass(frozen=True)
+class UncertainRequestSummary:
+    """Safe, read-only summary of an unresolved uncertain gateway request for operators."""
+
+    request_token: str
+    user_id: uuid.UUID
+    gateway_key_id: uuid.UUID | None
+    reservation_count: int
+    budget_ids: list[uuid.UUID]
+    reserved_amount: Decimal
+    dispatched_at: datetime | None
+    age_seconds: int
+
+
+@dataclass(frozen=True)
 class OperatorReconciliationResult:
     """Result of an explicit operator decision on an uncertain gateway request."""
 
@@ -61,6 +75,7 @@ class OperatorReconciliationResult:
     actual_cost: Decimal | None
     currency: str | None
     idempotency_updated: bool
+    dry_run: bool = False
 
 
 def _ensure_utc(dt: datetime | None) -> datetime:
@@ -127,6 +142,69 @@ def _resolve_reconciled_event_time(reservations: list[BudgetReservation]) -> dat
     return min(_ensure_utc(res.created_at) for res in reservations)
 
 
+async def list_uncertain_requests(
+    db: AsyncSession,
+    *,
+    limit: int = 50,
+    offset: int = 0,
+    now: datetime | None = None,
+) -> list[UncertainRequestSummary]:
+    """List unresolved uncertain requests deterministically without modifying any records."""
+    if limit < 1 or limit > 500:
+        raise InvalidReconciliationInputError("limit must be between 1 and 500")
+    if offset < 0:
+        raise InvalidReconciliationInputError("offset cannot be negative")
+
+    ref_now = _ensure_utc(now)
+    rows = list(
+        (
+            await db.scalars(
+                select(BudgetReservation)
+                .where(BudgetReservation.status == "uncertain")
+                .order_by(
+                    BudgetReservation.created_at.asc(),
+                    BudgetReservation.request_token.asc(),
+                    BudgetReservation.id.asc(),
+                )
+            )
+        ).all()
+    )
+
+    grouped: dict[str, list[BudgetReservation]] = {}
+    for row in rows:
+        grouped.setdefault(row.request_token, []).append(row)
+
+    summaries: list[UncertainRequestSummary] = []
+    for token, group in grouped.items():
+        first = group[0]
+        dispatched_candidates = [
+            _ensure_utc(r.dispatched_at) for r in group if r.dispatched_at is not None
+        ]
+        dispatched_at = min(dispatched_candidates) if dispatched_candidates else None
+        origin_time = dispatched_at or min(_ensure_utc(r.created_at) for r in group)
+        age_seconds = max(0, int((ref_now - origin_time).total_seconds()))
+        summaries.append(
+            UncertainRequestSummary(
+                request_token=token,
+                user_id=first.user_id,
+                gateway_key_id=first.gateway_key_id,
+                reservation_count=len(group),
+                budget_ids=sorted({r.budget_id for r in group}, key=str),
+                reserved_amount=first.reserved_amount,
+                dispatched_at=dispatched_at,
+                age_seconds=age_seconds,
+            )
+        )
+
+    summaries.sort(
+        key=lambda item: (
+            item.dispatched_at or datetime.min.replace(tzinfo=UTC),
+            item.request_token,
+        )
+    )
+    return summaries[offset : offset + limit]
+
+
 async def _reconcile_uncertain_locked(
     db: AsyncSession,
     *,
@@ -139,13 +217,14 @@ async def _reconcile_uncertain_locked(
     model_name: str | None,
     reason: str,
     ref_now: datetime,
+    dry_run: bool = False,
 ) -> OperatorReconciliationResult:
     res_stmt = (
         select(BudgetReservation)
         .where(BudgetReservation.request_token == request_token)
         .order_by(BudgetReservation.id.asc())
     )
-    if _is_postgresql(db):
+    if _is_postgresql(db) and not dry_run:
         res_stmt = res_stmt.with_for_update()
 
     reservations = list((await db.scalars(res_stmt)).all())
@@ -175,6 +254,7 @@ async def _reconcile_uncertain_locked(
             actual_cost=existing_actual,
             currency=normalized_currency if outcome == "finalized" else None,
             idempotency_updated=False,
+            dry_run=dry_run,
         )
 
     if statuses != {"uncertain"}:
@@ -195,9 +275,25 @@ async def _reconcile_uncertain_locked(
     idem_record: GatewayIdempotencyRecord | None = None
     if idem_uuid is not None:
         idem_stmt = select(GatewayIdempotencyRecord).where(GatewayIdempotencyRecord.id == idem_uuid)
-        if _is_postgresql(db):
+        if _is_postgresql(db) and not dry_run:
             idem_stmt = idem_stmt.with_for_update()
         idem_record = await db.scalar(idem_stmt)
+
+    if dry_run:
+        would_update_idem = idem_record is not None and idem_record.status == "uncertain"
+        planned_count = len(reservations)
+        await db.rollback()
+        return OperatorReconciliationResult(
+            request_token=request_token,
+            outcome=outcome,
+            updated_reservations=planned_count,
+            already_reconciled=False,
+            usage_log_id=None,
+            actual_cost=quantized_cost if outcome == "finalized" else None,
+            currency=normalized_currency if outcome == "finalized" else None,
+            idempotency_updated=would_update_idem,
+            dry_run=True,
+        )
 
     reservation_ids = [res.id for res in reservations]
     first_res = reservations[0]
@@ -386,6 +482,7 @@ async def reconcile_uncertain_request(
     model_name: str | None = None,
     reason: str = "operator_reconciled",
     now: datetime | None = None,
+    dry_run: bool = False,
 ) -> OperatorReconciliationResult:
     """Apply an explicit operator reconciliation decision to an uncertain gateway request.
 
@@ -394,6 +491,7 @@ async def reconcile_uncertain_request(
       emits an atomic AuditLog entry, and transitions reservations uncertain -> finalized.
     - outcome='released': confirms no provider charge, emits an atomic AuditLog entry,
       and transitions reservations uncertain -> released.
+    - dry_run=True: strictly read-only preview; never mutates or commits database state.
     - Idempotent when repeated with the same outcome; rejects invalid/conflicting transitions.
     """
     token = request_token.strip()
@@ -426,7 +524,7 @@ async def reconcile_uncertain_request(
 
     ref_now = _ensure_utc(now)
 
-    if _is_postgresql(db):
+    if _is_postgresql(db) or dry_run:
         return await _reconcile_uncertain_locked(
             db,
             request_token=token,
@@ -438,6 +536,7 @@ async def reconcile_uncertain_request(
             model_name=model_name,
             reason=reason,
             ref_now=ref_now,
+            dry_run=dry_run,
         )
 
     # On SQLite, look up user_id first so reconciliation shares the same per-user lock as
@@ -463,4 +562,5 @@ async def reconcile_uncertain_request(
             model_name=model_name,
             reason=reason,
             ref_now=ref_now,
+            dry_run=False,
         )

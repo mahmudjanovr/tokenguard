@@ -26,6 +26,7 @@ from app.core.security import hash_password
 from app.db.models import User
 from app.modules.audit.service import record_audit_event
 from app.modules.gateway.recovery import (
+    list_uncertain_requests,
     reconcile_interrupted_gateway_state,
     reconcile_uncertain_request,
 )
@@ -204,6 +205,32 @@ async def _run_cli(args: argparse.Namespace) -> int:
                 )
                 return 0
 
+            if args.command == "list-uncertain":
+                items = await list_uncertain_requests(
+                    db,
+                    limit=args.limit,
+                    offset=args.offset,
+                )
+                payload = [
+                    {
+                        "request_token": item.request_token,
+                        "user_id": str(item.user_id),
+                        "gateway_key_id": str(item.gateway_key_id)
+                        if item.gateway_key_id is not None
+                        else None,
+                        "reservation_count": item.reservation_count,
+                        "budget_ids": [str(bid) for bid in item.budget_ids],
+                        "reserved_amount": str(item.reserved_amount),
+                        "dispatched_at": item.dispatched_at.isoformat()
+                        if item.dispatched_at is not None
+                        else None,
+                        "age_seconds": item.age_seconds,
+                    }
+                    for item in items
+                ]
+                print(json.dumps(payload, indent=2))
+                return 0
+
             if args.command == "reconcile-uncertain":
                 parsed_cost: Decimal | None = None
                 if args.actual_cost is not None:
@@ -222,8 +249,18 @@ async def _run_cli(args: argparse.Namespace) -> int:
                     provider=args.provider,
                     model_name=args.model,
                     reason=args.reason,
+                    dry_run=args.dry_run,
                 )
-                status_note = "already_reconciled" if op_result.already_reconciled else "updated"
+                if op_result.dry_run:
+                    status_note = (
+                        "dry_run:already_reconciled"
+                        if op_result.already_reconciled
+                        else "dry_run:would_update"
+                    )
+                else:
+                    status_note = (
+                        "already_reconciled" if op_result.already_reconciled else "updated"
+                    )
                 print(
                     f"Uncertain request reconciliation ({status_note}): "
                     f"token={op_result.request_token}, outcome={op_result.outcome}, "
@@ -265,6 +302,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Reconcile abandoned gateway idempotency leases and stale budget reservations",
     )
 
+    p_list = sub.add_parser(
+        "list-uncertain",
+        help="Read-only listing of unresolved uncertain gateway requests for operator review",
+    )
+    p_list.add_argument(
+        "--limit",
+        type=int,
+        default=50,
+        help="Maximum uncertain requests to display (1-500, default 50)",
+    )
+    p_list.add_argument(
+        "--offset",
+        type=int,
+        default=0,
+        help="Pagination offset (default 0)",
+    )
+
     p_rec = sub.add_parser(
         "reconcile-uncertain",
         help="Apply an explicit operator decision (finalized or released) to an uncertain request",
@@ -297,6 +351,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--reason",
         default="operator_reconciled",
         help="Short audit reason recorded on the reservation",
+    )
+    p_rec.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Preview reconciliation impact without modifying database state",
     )
     return parser
 
