@@ -1,113 +1,154 @@
 # TokenGuard
 
-**AI Token Monitoring & Control System** — a personal web platform for monitoring AI API usage, tracking token consumption, calculating costs, and controlling API spending through a central AI gateway.
+**AI Token Monitoring & Control System** — a modular monolith platform for routing AI API traffic through a Central AI Gateway, tracking exact token consumption, calculating Decimal-accurate costs from dynamic versioned pricing, and enforcing RPM/TPM rate limits and spending budgets.
+
+---
+
+## Key Capabilities
+
+- **Central AI Gateway (`POST /api/v1/gateway/chat/completions`):** Virtual `tg_live_*` API key authentication (`Bearer` or `X-API-Key`), scope verification (`gateway:invoke`), pre-flight rate limits & budgets, server-side credential decryption, latency & error tracking, and idempotent usage logging.
+- **Multi-Provider Adapters:** Isolated async adapters for **OpenAI**, **Google Gemini**, **Anthropic**, and **OpenRouter** with normalized usage extraction and secret-scrubbed error handling.
+- **Dynamic Versioned Model Pricing:** Stored in PostgreSQL (never hardcoded), Decimal-exclusive cost calculation with cached-token semantics, admin RBAC (`is_admin`), and PostgreSQL `pg_advisory_xact_lock` concurrency safety.
+- **Rate Limits & Budgets:** Redis-backed UTC minute-window RPM/TPM throttling (`429` + `Retry-After`) and UTC daily/weekly/monthly spending caps (soft-alert headers + hard-stop `402`).
+- **Dark Developer Dashboard (`frontend/`):** Next.js 15 App Router, React 19, TypeScript, Tailwind CSS 4, Recharts, and `HttpOnly` cookie session authentication (zero `localStorage` secret storage).
 
 ---
 
 ## Architecture Overview
 
-TokenGuard is structured as a **modular monolith** with cleanly separated frontend and backend services:
-
-- **Frontend (`frontend/`)**: Next.js (App Router), TypeScript, Tailwind CSS, shadcn/ui, Recharts.
-- **Backend (`backend/`)**: Python, FastAPI, SQLAlchemy (async), Alembic.
-- **Infrastructure (`docker-compose.yml`)**: PostgreSQL 16 (persistent relational storage) and Redis 7 (rate limiting, counters, caching).
-
-### Supported & Planned Providers
-
-- OpenAI
-- Google Gemini
-- Anthropic
-- OpenRouter
-- Ollama (future local integration)
-
----
-
-## Project Structure
-
 ```text
 TokenGuard/
+├── .github/workflows/ci.yml  # GitHub Actions CI (Ruff, Mypy, Pytest, TSC, ESLint, Next build)
 ├── backend/                  # FastAPI modular monolith & Central AI Gateway
-│   ├── alembic/              # Database migrations
+│   ├── alembic/              # Async migrations (PostgreSQL 16/18, Neon, SQLite dev)
 │   ├── app/
-│   │   ├── api/v1/           # REST API endpoints
-│   │   ├── core/             # Config, database, Redis lifecycle
-│   │   └── modules/          # gateway, providers, usage, budgets, rate_limits, pricing
-│   ├── tests/
-│   ├── alembic.ini
-│   ├── pyproject.toml
-│   └── requirements.txt
-├── frontend/                 # Next.js dark-first dashboard UI
+│   │   ├── api/v1/           # REST API v1 router aggregation & health check
+│   │   ├── core/             # Config guards, Neon-aware async DB, Redis/memory cache, security
+│   │   ├── db/               # SQLAlchemy 2.0 ORM models (8 tables)
+│   │   └── modules/          # auth, audit, gateway, providers, pricing, usage, rate_limits, budgets
+│   └── tests/                # 56 pytest tests (incl. live Neon PostgreSQL 18 integration test)
+├── frontend/                 # Next.js 15 dark-first developer dashboard
 │   ├── src/
-│   │   ├── app/              # App Router pages & layouts
-│   │   ├── components/ui/    # shadcn/ui components
-│   │   ├── lib/              # Utilities & API client helpers
-│   │   └── types/            # Shared TypeScript interfaces
-│   ├── components.json
-│   ├── next.config.ts
-│   ├── package.json
-│   └── tsconfig.json
-├── docs/
-│   ├── architecture.md
-│   └── development-roadmap.md
-├── .env.example
-├── .gitignore
-├── .gitattributes
-├── docker-compose.yml
-└── README.md
+│   │   ├── app/              # /, /usage, /providers, /gateway-keys, /rate-limits, /budgets, /pricing, /login, /register
+│   │   ├── components/       # UI primitives, AuthProvider, DashboardShell
+│   │   ├── lib/              # Cookie-based typed API client & formatters
+│   │   └── types/            # Shared TypeScript API contracts
+│   └── tests/                # Node 22 native TypeScript unit tests
+├── docs/                     # Architecture, roadmap, security, phase & production-readiness reports
+├── docker-compose.yml        # Local PostgreSQL 16 + Redis 7
+└── .env.example              # Environment variable template (no secrets)
 ```
 
 ---
 
-## Quick Start (Local Development)
+## Quick Start
 
 ### Prerequisites
+- Python 3.11+ (3.12 recommended)
+- Node.js 22+ & npm
+- Docker & Docker Compose *(optional — SQLite + in-memory cache supported in `development`/`testing`)*
 
-- Docker & Docker Compose
-- Python 3.11+
-- Node.js 20+ & npm
-- Git
-
-### 1. Environment Setup
-
+### 1. Configure Environment
 ```bash
 cp .env.example .env
-# Edit .env with your database/redis passwords, encryption key, and server-side provider API keys
 ```
-
-### 2. Start PostgreSQL & Redis
-
+Generate a 32-byte base64url AES-256-GCM key for `CREDENTIALS_ENCRYPTION_KEY`:
 ```bash
-docker compose up -d
+python3 -c "import os, base64; print(base64.urlsafe_b64encode(os.urandom(32)).decode())"
+```
+And a strong `SECRET_KEY` (>= 32 chars):
+```bash
+openssl rand -hex 32
 ```
 
-### 3. Start Backend
+### 2. Start Infrastructure (PostgreSQL + Redis)
+- **With Docker:**
+  ```bash
+  docker compose up -d
+  ```
+- **With Neon PostgreSQL:** Set `DATABASE_URL` in `.env` to your Neon connection string (`postgresql://...?sslmode=require&channel_binding=require`). TokenGuard automatically normalizes it for `asyncpg` and SSL.
+- **Docker-free local dev (`development` only):** Uncomment `DATABASE_URL=sqlite+aiosqlite:///./tokenguard_dev.db` and `CACHE_BACKEND=memory` in `.env`.
 
+### 3. Run Database Migrations & Backend
 ```bash
 cd backend
-python -m venv .venv
-# On Windows PowerShell: .venv\Scripts\Activate.ps1
-# On Linux/macOS: source .venv/bin/activate
-pip install -r requirements.txt
+python3 -m venv .venv
+source .venv/bin/activate   # Windows PowerShell: .venv\Scripts\Activate.ps1
+pip install -e ".[dev]"
+alembic upgrade head
 uvicorn app.main:app --reload --port 8000
 ```
+Health check: `http://localhost:8000/api/v1/health`
 
-API health check: `http://localhost:8000/api/v1/health`
-
-### 4. Start Frontend
-
+### 4. Start Frontend Dashboard
 ```bash
 cd frontend
-npm install
+npm ci
 npm run dev
 ```
-
 Dashboard URL: `http://localhost:3000`
 
 ---
 
-## Security Principles
+## Using the Central AI Gateway
 
-- Upstream provider API keys are **never** exposed to the frontend or returned in API responses.
-- Provider credentials stored in the database are encrypted at rest.
-- Model pricing is stored and managed dynamically in PostgreSQL (never hardcoded).
-- All client AI traffic routes through the Central AI Gateway for pre-flight budget and rate-limit enforcement.
+1. Register and sign in at `http://localhost:3000`.
+2. Add an encrypted upstream provider API key on **Providers & Models** (`/providers`).
+3. Issue a virtual gateway key (`tg_live_...`) on **Gateway Keys** (`/gateway-keys`).
+4. Call the gateway proxy from any client or script:
+
+```bash
+curl -X POST http://localhost:8000/api/v1/gateway/chat/completions \
+  -H "Authorization: Bearer tg_live_YOUR_KEY" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: req-001" \
+  -d '{
+    "provider": "openai",
+    "model": "gpt-4o-mini",
+    "messages": [{"role": "user", "content": "Hello from TokenGuard!"}]
+  }'
+```
+
+---
+
+## API Surface (`/api/v1`)
+
+| Group | Endpoints |
+| --- | --- |
+| **Auth** | `POST /auth/register`, `POST /auth/login` (sets `HttpOnly` cookie + returns JWT), `POST /auth/logout`, `GET /auth/me` |
+| **Gateway Proxy** | `POST /gateway/chat/completions` (`Bearer` or `X-API-Key` virtual key) |
+| **Gateway Keys** | `GET /gateway-keys`, `POST /gateway-keys`, `POST /gateway-keys/{id}/revoke` |
+| **Providers** | `GET/POST /providers/credentials`, `GET/PATCH/DELETE /providers/credentials/{id}`, `POST .../validate`, `POST .../sync-models`, `GET /providers/models` |
+| **Rate Limits** | `GET/POST /rate-limits`, `GET/PATCH/DELETE /rate-limits/{id}` |
+| **Budgets** | `GET/POST /budgets`, `GET/PATCH/DELETE /budgets/{id}` |
+| **Pricing** | `GET /pricing`, `GET /pricing/{provider}/{model_id}`, `POST /pricing` (admin), `PUT /pricing/{id}` (admin) |
+| **Usage Analytics** | `GET /usage`, `GET /usage/summary`, `GET /usage/by-provider`, `GET /usage/by-model`, `GET /usage/timeline` |
+
+---
+
+## Verification & Quality Checks
+
+### Backend
+```bash
+cd backend
+ruff check app alembic tests
+mypy app
+pytest -v
+```
+*(Set `TEST_POSTGRES_URL` to a dedicated Neon test branch to include the live PostgreSQL 18 integration test.)*
+
+### Frontend
+```bash
+cd frontend
+npm run typecheck
+npm run lint
+npm test
+npm run build
+```
+
+---
+
+## Security & Production Documentation
+- Security Architecture: [`docs/security.md`](docs/security.md)
+- Production Readiness & Deployment Guide: [`docs/production-readiness.md`](docs/production-readiness.md)
+- Development Roadmap: [`docs/development-roadmap.md`](docs/development-roadmap.md)
