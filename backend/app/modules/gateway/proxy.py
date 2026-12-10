@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.redis import CacheBackend
 from app.core.security import decrypt_secret
-from app.db.models import ProviderCredential
+from app.db.models import BudgetReservation, ProviderCredential
 from app.modules.budgets.service import (
     estimate_request_cost,
     finalize_budget_reservations,
@@ -337,6 +337,26 @@ async def execute_gateway_chat(
     # 5. Atomically record usage, settle reservations (active/uncertain), and complete idempotency
     usage = provider_resp.usage
     try:
+        # Lock reservations in deterministic id ASC order BEFORE touching usage_logs so
+        # late settlement and operator reconciliation share one deadlock-free lock order.
+        if reservation_ids:
+            lock_stmt = (
+                select(BudgetReservation)
+                .where(BudgetReservation.id.in_(reservation_ids))
+                .order_by(BudgetReservation.id.asc())
+            )
+            bind = db.get_bind()
+            if bind is not None and bind.dialect.name == "postgresql":
+                lock_stmt = lock_stmt.with_for_update()
+            locked_reservations = list((await db.scalars(lock_stmt)).all())
+            if len(locked_reservations) != len(reservation_ids) or any(
+                res.status not in ("active", "uncertain") for res in locked_reservations
+            ):
+                await db.rollback()
+                raise GatewaySettlementConflictError(
+                    "Budget reservation was already reconciled before late response arrived"
+                )
+
         usage_log = await record_usage(
             db,
             UsageRecordInput(

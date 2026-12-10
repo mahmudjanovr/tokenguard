@@ -1109,3 +1109,357 @@ async def test_postgres_live_uncertain_reconciliation_and_budget_race() -> None:
         async with admin_engine.begin() as conn:
             await conn.execute(text(f"DROP SCHEMA IF EXISTS {schema} CASCADE"))
         await admin_engine.dispose()
+
+
+async def test_db_failure_during_finalization_preserves_uncertain_and_blocks_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SQLite: DB failure after provider 200 leaves reservation & idempotency uncertain."""
+    from app.modules.gateway import proxy as proxy_mod
+
+    factory, user, gw_key, budget = await _make_env(
+        tmp_path,
+        monkeypatch,
+        budget_limit=Decimal("1.00000000"),
+    )
+    cache = InMemoryCacheBackend()
+    t0 = datetime(2026, 6, 15, 12, 0, 0, tzinfo=UTC)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _req: _ok_openai_response()))
+    payload = GatewayChatRequest(
+        provider="openai",
+        model="gpt-4o-mini",
+        messages=[ProviderChatMessage(role="user", content="Fail DB finalization")],
+    )
+
+    orig_record_usage = proxy_mod.record_usage
+
+    async def boom_record_usage(*args: object, **kwargs: object) -> object:
+        raise RuntimeError("simulated DB failure during finalization")
+
+    monkeypatch.setattr(proxy_mod, "record_usage", boom_record_usage)
+    try:
+        async with factory() as db:
+            with pytest.raises(RuntimeError, match="simulated DB failure"):
+                await execute_gateway_chat(
+                    db,
+                    cache,
+                    auth_ctx=GatewayAuthContext(gateway_key=gw_key, user=user),
+                    payload=payload,
+                    idempotency_key="db-fail-finalization-1",
+                    http_client=client,
+                    now=t0,
+                    estimated_cost_override=Decimal("0.80"),
+                )
+
+        # Reservation & idempotency MUST be 'uncertain', reserved spend retained, 0 UsageLogs
+        async with factory() as db:
+            res_row = await db.scalar(select(BudgetReservation))
+            idem_row = await db.scalar(
+                select(GatewayIdempotencyRecord).where(
+                    GatewayIdempotencyRecord.idempotency_key == "db-fail-finalization-1"
+                )
+            )
+            assert res_row is not None and res_row.status == "uncertain"
+            assert idem_row is not None and idem_row.status == "uncertain"
+            assert len(list((await db.scalars(select(UsageLog))).all())) == 0
+            assert await get_budget_reserved_spend(db, budget, now=t0) == Decimal("0.80000000")
+
+            # New request for $0.30 is blocked by retained uncertain spend
+            monkeypatch.setattr(proxy_mod, "record_usage", orig_record_usage)
+            with pytest.raises(BudgetExceededError):
+                await execute_gateway_chat(
+                    db,
+                    cache,
+                    auth_ctx=GatewayAuthContext(gateway_key=gw_key, user=user),
+                    payload=payload,
+                    idempotency_key="db-fail-bypass-attempt",
+                    http_client=client,
+                    now=t0,
+                    estimated_cost_override=Decimal("0.30"),
+                )
+    finally:
+        monkeypatch.setattr(proxy_mod, "record_usage", orig_record_usage)
+        await client.aclose()
+        await cache.aclose()
+        await factory.kw["bind"].dispose()  # type: ignore[union-attr]
+
+
+async def test_multi_budget_daily_weekly_monthly_and_repeat_recovery_idempotency(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SQLite: daily/weekly/monthly budgets include reconciled UsageLog; repeat recovery safe."""
+    factory, user, gw_key, daily_budget = await _make_env(
+        tmp_path,
+        monkeypatch,
+        budget_limit=Decimal("5.00000000"),
+    )
+    t_dispatch = datetime(2026, 6, 17, 15, 0, 0, tzinfo=UTC)  # Wednesday
+    t_after = t_dispatch + timedelta(minutes=10)
+
+    try:
+        async with factory() as db:
+            weekly_budget = Budget(
+                user_id=user.id,
+                gateway_key_id=gw_key.id,
+                name="Weekly Cap",
+                period="weekly",
+                limit_amount=Decimal("20.00000000"),
+                hard_stop=True,
+                is_active=True,
+            )
+            monthly_budget = Budget(
+                user_id=user.id,
+                gateway_key_id=gw_key.id,
+                name="Monthly Cap",
+                period="monthly",
+                limit_amount=Decimal("100.00000000"),
+                hard_stop=True,
+                is_active=True,
+            )
+            db.add_all([weekly_budget, monthly_budget])
+            await db.commit()
+            await db.refresh(weekly_budget)
+            await db.refresh(monthly_budget)
+
+            res = await reserve_budgets_preflight(
+                db,
+                user_id=user.id,
+                gateway_key_id=gw_key.id,
+                estimated_cost=Decimal("1.25"),
+                now=t_dispatch,
+                lease_seconds=30,
+            )
+            assert len(res.reservation_ids) == 3
+            await mark_budget_reservations_dispatched(
+                db,
+                reservation_ids=res.reservation_ids,
+                now=t_dispatch,
+            )
+            tok = res.request_token
+
+            # Repeated recovery sweeps are idempotent
+            rep1 = await reconcile_interrupted_gateway_state(db, now=t_after)
+            rep2 = await reconcile_interrupted_gateway_state(db, now=t_after)
+            assert rep1.budget_reservations_marked_uncertain == 3
+            assert rep2.budget_reservations_marked_uncertain == 0
+
+            # Reconcile finalized -> all 3 budgets include the single $1.10 UsageLog
+            out = await reconcile_uncertain_request(
+                db,
+                request_token=tok,
+                outcome="finalized",
+                operator="ops@tokenguard.io",
+                actual_cost=Decimal("1.10"),
+                currency="USD",
+                provider="openai",
+                model_name="gpt-4o-mini",
+                now=t_after,
+            )
+            assert out.updated_reservations == 3
+            assert len(list((await db.scalars(select(UsageLog))).all())) == 1
+            for b in (daily_budget, weekly_budget, monthly_budget):
+                assert await get_budget_spend(db, b, now=t_after) == Decimal("1.10000000")
+                assert await get_budget_reserved_spend(db, b, now=t_after) == Decimal("0.00000000")
+    finally:
+        await factory.kw["bind"].dispose()  # type: ignore[union-attr]
+
+
+@pytest.mark.skipif(
+    not os.environ.get("TEST_POSTGRES_URL"),
+    reason="TEST_POSTGRES_URL not set; skipping live PostgreSQL late-vs-operator race test",
+)
+async def test_postgres_live_late_provider_success_vs_operator_reconciliation_race(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Live Neon PostgreSQL: late provider 200 racing directly with operator reconciliation."""
+    enc_key = base64.urlsafe_b64encode(os.urandom(32)).decode("ascii")
+    monkeypatch.setattr(settings, "CREDENTIALS_ENCRYPTION_KEY", enc_key)
+
+    raw_url = os.environ["TEST_POSTGRES_URL"]
+    pg_url, connect_args = normalize_asyncpg_url(raw_url)
+    schema = validate_isolated_schema_name(generate_isolated_schema_name())
+
+    admin_engine = create_async_engine(pg_url, connect_args=connect_args)
+    isolated_engine = create_isolated_pg_engine(pg_url, connect_args, schema)
+    cache = InMemoryCacheBackend()
+    t0 = datetime(2026, 6, 15, 12, 0, 0, tzinfo=UTC)
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class GatedTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            entered.set()
+            await release.wait()
+            return _ok_openai_response(100, 100)  # $0.30
+
+    client = httpx.AsyncClient(transport=GatedTransport())
+
+    try:
+        async with admin_engine.begin() as conn:
+            await conn.execute(text(f"CREATE SCHEMA {schema}"))
+
+        backend_dir = Path(__file__).resolve().parents[1]
+        cfg = Config(str(backend_dir / "alembic.ini"))
+        cfg.set_main_option("script_location", str(backend_dir / "alembic"))
+        cfg.set_main_option("sqlalchemy.url", pg_url.replace("%", "%%"))
+        cfg.set_main_option("tokenguard_test_schema", schema)
+        if connect_args.get("ssl") == "require":
+            cfg.set_main_option("tokenguard_ssl_require", "1")
+        await asyncio.to_thread(command.upgrade, cfg, "head")
+
+        factory = async_sessionmaker(
+            bind=isolated_engine,
+            class_=AsyncSession,
+            expire_on_commit=False,
+        )
+        async with factory() as db:
+            user = User(
+                email="pg-late-race@tokenguard.io",
+                password_hash=hash_password("VerySecurePassword123!"),
+                is_active=True,
+            )
+            db.add(user)
+            await db.flush()
+            _, prefix, key_hash = generate_gateway_key()
+            gw_key = GatewayKey(
+                user_id=user.id,
+                name="PG Late Key",
+                key_prefix=prefix,
+                key_hash=key_hash,
+                scopes=["gateway:invoke"],
+                is_active=True,
+            )
+            cred = ProviderCredential(
+                user_id=user.id,
+                provider="openai",
+                label="OpenAI",
+                encrypted_api_key=encrypt_secret("sk-pg-late-secret"),
+                key_hint="...cret",
+                is_active=True,
+            )
+            pricing = ModelPricing(
+                provider="openai",
+                model_name="gpt-4o-mini",
+                input_cost_per_million=Decimal("1000.00000000"),
+                output_cost_per_million=Decimal("2000.00000000"),
+                cached_input_cost_per_million=Decimal("500.00000000"),
+                currency="USD",
+                pricing_unit="per_1m_tokens",
+                effective_from=datetime(2026, 1, 1, tzinfo=UTC),
+                is_active=True,
+            )
+            db.add_all([gw_key, cred, pricing])
+            await db.flush()
+            budget = Budget(
+                user_id=user.id,
+                gateway_key_id=gw_key.id,
+                name="PG Late Cap",
+                period="daily",
+                limit_amount=Decimal("2.00000000"),
+                hard_stop=True,
+                is_active=True,
+            )
+            db.add(budget)
+            await db.commit()
+            await db.refresh(user)
+            await db.refresh(gw_key)
+
+        payload = GatewayChatRequest(
+            provider="openai",
+            model="gpt-4o-mini",
+            messages=[ProviderChatMessage(role="user", content="Race late vs operator")],
+        )
+
+        async def late_gateway_worker() -> str:
+            async with factory() as db:
+                try:
+                    await execute_gateway_chat(
+                        db,
+                        cache,
+                        auth_ctx=GatewayAuthContext(gateway_key=gw_key, user=user),
+                        payload=payload,
+                        idempotency_key="pg-late-race-key",
+                        http_client=client,
+                        now=t0,
+                        estimated_cost_override=Decimal("0.40"),
+                    )
+                    return "gateway_settled"
+                except GatewaySettlementConflictError:
+                    return "gateway_conflict"
+
+        gw_task = asyncio.create_task(late_gateway_worker())
+        await entered.wait()
+
+        # Recovery marks dispatched reservation + idempotency uncertain before the race
+        t_after = t0 + timedelta(minutes=10)
+        async with factory() as db:
+            await reconcile_interrupted_gateway_state(db, now=t_after)
+            idem = await db.scalar(
+                select(GatewayIdempotencyRecord).where(
+                    GatewayIdempotencyRecord.idempotency_key == "pg-late-race-key"
+                )
+            )
+            assert idem is not None
+            req_token = idem.id.hex
+
+        async def operator_worker() -> str:
+            async with factory() as db:
+                try:
+                    res = await reconcile_uncertain_request(
+                        db,
+                        request_token=req_token,
+                        outcome="finalized",
+                        operator="ops@tokenguard.io",
+                        actual_cost=Decimal("0.30"),
+                        currency="USD",
+                        provider="openai",
+                        model_name="gpt-4o-mini",
+                        now=t_after,
+                    )
+                    return "operator_already" if res.already_reconciled else "operator_settled"
+                except InvalidReconciliationStateError:
+                    return "operator_conflict"
+
+        # Release late provider response and launch operator reconciliation simultaneously!
+        release.set()
+        gw_outcome, op_outcome = await asyncio.gather(gw_task, operator_worker())
+
+        # Strictly one writer wins; loser receives a controlled conflict / already-reconciled
+        assert (gw_outcome, op_outcome) in {
+            ("gateway_settled", "operator_already"),
+            ("gateway_settled", "operator_conflict"),
+            ("gateway_conflict", "operator_settled"),
+        }
+
+        async with factory() as db:
+            logs = list(
+                (await db.scalars(select(UsageLog).where(UsageLog.user_id == user.id))).all()
+            )
+            assert len(logs) == 1
+            assert logs[0].cost_amount == Decimal("0.30000000")
+            audits = list(
+                (
+                    await db.scalars(
+                        select(AuditLog).where(
+                            AuditLog.user_id == user.id,
+                            AuditLog.event_type == "budget.reservation_reconciled",
+                        )
+                    )
+                ).all()
+            )
+            expected_audits = 1 if op_outcome == "operator_settled" else 0
+            assert len(audits) == expected_audits
+            res_row = await db.scalar(
+                select(BudgetReservation).where(BudgetReservation.request_token == req_token)
+            )
+            assert res_row is not None and res_row.status == "finalized"
+    finally:
+        await client.aclose()
+        await cache.aclose()
+        await isolated_engine.dispose()
+        async with admin_engine.begin() as conn:
+            await conn.execute(text(f"DROP SCHEMA IF EXISTS {schema} CASCADE"))
+        await admin_engine.dispose()
