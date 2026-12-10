@@ -20,6 +20,7 @@ from app.core.database import Base
 from app.core.redis import InMemoryCacheBackend
 from app.core.security import encrypt_secret, generate_gateway_key, hash_password
 from app.db.models import (
+    AuditLog,
     Budget,
     BudgetReservation,
     GatewayIdempotencyRecord,
@@ -451,6 +452,7 @@ async def test_late_success_settles_uncertain_and_rejects_after_operator_reconci
                 db,
                 request_token=idem2.id.hex,
                 outcome="released",
+                operator="ops@tokenguard.io",
                 reason="confirmed_no_charge",
                 now=t0 + timedelta(minutes=11),
             )
@@ -530,6 +532,7 @@ async def test_operator_reconciliation_idempotency_validation_and_cli_parser(
                 db,
                 request_token=tok_charge,
                 outcome="finalized",
+                operator="ops@tokenguard.io",
                 actual_cost=Decimal("0.55"),
                 currency="USD",
                 reason="provider_invoice_verified",
@@ -540,6 +543,7 @@ async def test_operator_reconciliation_idempotency_validation_and_cli_parser(
                 db,
                 request_token=tok_charge,
                 outcome="finalized",
+                operator="ops@tokenguard.io",
                 actual_cost=Decimal("0.55"),
                 currency="USD",
                 now=t0 + timedelta(minutes=6),
@@ -553,6 +557,7 @@ async def test_operator_reconciliation_idempotency_validation_and_cli_parser(
                     db,
                     request_token=tok_charge,
                     outcome="released",
+                    operator="ops@tokenguard.io",
                     now=t0 + timedelta(minutes=7),
                 )
 
@@ -561,6 +566,7 @@ async def test_operator_reconciliation_idempotency_validation_and_cli_parser(
                 db,
                 request_token=tok_release,
                 outcome="released",
+                operator="ops@tokenguard.io",
                 reason="provider_confirmed_no_charge",
                 now=t0 + timedelta(minutes=5),
             )
@@ -569,6 +575,7 @@ async def test_operator_reconciliation_idempotency_validation_and_cli_parser(
                 db,
                 request_token=tok_release,
                 outcome="released",
+                operator="ops@tokenguard.io",
                 now=t0 + timedelta(minutes=6),
             )
             assert r2.updated_reservations == 0 and r2.already_reconciled
@@ -576,6 +583,25 @@ async def test_operator_reconciliation_idempotency_validation_and_cli_parser(
             # Verify exact accounting: $0.55 finalized spend, $0.00 reserved spend
             assert await get_budget_spend(db, budget, now=t0) == Decimal("0.55000000")
             assert await get_budget_reserved_spend(db, budget, now=t0) == Decimal("0.00000000")
+
+            # Verify immutable AuditLog: strictly 2 events (1 finalized + 1 released), no duplicates
+            audit_rows = list(
+                (
+                    await db.scalars(
+                        select(AuditLog)
+                        .where(AuditLog.event_type == "budget.reservation_reconciled")
+                        .order_by(AuditLog.created_at.asc())
+                    )
+                ).all()
+            )
+            assert len(audit_rows) == 2
+            by_outcome = {row.metadata_json["outcome"]: row.metadata_json for row in audit_rows}
+            assert by_outcome["finalized"]["operator"] == "ops@tokenguard.io"
+            assert by_outcome["finalized"]["actual_cost"] == "0.55000000"
+            assert by_outcome["finalized"]["reason"] == "provider_invoice_verified"
+            assert by_outcome["released"]["operator"] == "ops@tokenguard.io"
+            assert by_outcome["released"]["reason"] == "provider_confirmed_no_charge"
+            assert "actual_cost" not in by_outcome["released"]
 
         # Verify CLI parser for reconcile-uncertain
         parser = build_parser()
@@ -586,6 +612,8 @@ async def test_operator_reconciliation_idempotency_validation_and_cli_parser(
                 tok_charge,
                 "--outcome",
                 "finalized",
+                "--operator",
+                "ops@tokenguard.io",
                 "--actual-cost",
                 "0.55",
                 "--currency",
@@ -594,6 +622,7 @@ async def test_operator_reconciliation_idempotency_validation_and_cli_parser(
         )
         assert args.command == "reconcile-uncertain"
         assert args.outcome == "finalized"
+        assert args.operator == "ops@tokenguard.io"
         assert args.actual_cost == "0.55"
     finally:
         await client.aclose()
@@ -677,6 +706,7 @@ async def test_multi_budget_reconciliation_uses_dispatch_timestamp_when_monthly_
                 db,
                 request_token=req_token,
                 outcome="finalized",
+                operator="ops@tokenguard.io",
                 actual_cost=Decimal("0.80"),
                 currency="USD",
                 provider="openai",
@@ -743,6 +773,7 @@ async def test_multi_budget_reconciliation_uses_dispatch_timestamp_when_monthly_
                     db,
                     request_token=bad_tok,
                     outcome="finalized",
+                    operator="ops@tokenguard.io",
                     actual_cost=Decimal("0.50"),
                     now=t_reconcile,
                 )
@@ -778,7 +809,7 @@ async def test_reconciliation_cost_validation_boundaries_and_zero_mutation(
         with pytest.raises(InvalidReconciliationInputError):
             validate_reconciliation_cost(bad)
 
-    # 3. Verify invalid cost never mutates reservations or UsageLog in DB
+    # 3. Verify invalid cost or blank operator never mutates reservations, UsageLog, or AuditLog
     factory, user, gw_key, budget = await _make_env(tmp_path, monkeypatch)
     t0 = datetime(2026, 6, 15, 12, 0, 0, tzinfo=UTC)
     tok = "f2-zero-mutation-tok"
@@ -801,6 +832,17 @@ async def test_reconciliation_cost_validation_boundaries_and_zero_mutation(
             )
             await db.commit()
 
+        # Blank operator rejected
+        async with factory() as db:
+            with pytest.raises(InvalidReconciliationInputError):
+                await reconcile_uncertain_request(
+                    db,
+                    request_token=tok,
+                    outcome="released",
+                    operator="   ",
+                    now=t0,
+                )
+
         for bad in invalid_costs:
             async with factory() as db:
                 with pytest.raises(InvalidReconciliationInputError):
@@ -808,11 +850,12 @@ async def test_reconciliation_cost_validation_boundaries_and_zero_mutation(
                         db,
                         request_token=tok,
                         outcome="finalized",
+                        operator="ops@tokenguard.io",
                         actual_cost=bad,
                         now=t0,
                     )
 
-        # Reservation remains untouched 'uncertain' and zero UsageLogs were created
+        # Reservation remains untouched 'uncertain' and zero UsageLogs/AuditLogs were created
         async with factory() as db:
             row = await db.scalar(
                 select(BudgetReservation).where(BudgetReservation.request_token == tok)
@@ -820,13 +863,24 @@ async def test_reconciliation_cost_validation_boundaries_and_zero_mutation(
             assert row is not None and row.status == "uncertain"
             logs = list((await db.scalars(select(UsageLog))).all())
             assert len(logs) == 0
+            audits = list(
+                (
+                    await db.scalars(
+                        select(AuditLog).where(
+                            AuditLog.event_type == "budget.reservation_reconciled"
+                        )
+                    )
+                ).all()
+            )
+            assert len(audits) == 0
 
-        # Zero cost finalized succeeds cleanly
+        # Zero cost finalized succeeds cleanly and creates 1 AuditLog
         async with factory() as db:
             zero_res = await reconcile_uncertain_request(
                 db,
                 request_token=tok,
                 outcome="finalized",
+                operator="ops@tokenguard.io",
                 actual_cost=Decimal("0"),
                 now=t0,
             )
@@ -849,6 +903,8 @@ async def test_reconciliation_cost_validation_boundaries_and_zero_mutation(
                     tok,
                     "--outcome",
                     "finalized",
+                    "--operator",
+                    "ops@tokenguard.io",
                     "--actual-cost",
                     bad_cli,
                 ]
@@ -964,6 +1020,7 @@ async def test_postgres_live_uncertain_reconciliation_and_budget_race() -> None:
                     db,
                     request_token=tok,
                     outcome="finalized",
+                    operator="ops@tokenguard.io",
                     actual_cost=Decimal("0.60"),
                     currency="USD",
                     provider="openai",
@@ -985,6 +1042,13 @@ async def test_postgres_live_uncertain_reconciliation_and_budget_race() -> None:
             logs = list(logs_res.all())
             assert len(logs) == 1
             assert logs[0].cost_amount == Decimal("0.60000000")
+            audit_res = await db.scalars(
+                select(AuditLog).where(
+                    AuditLog.user_id == user_id,
+                    AuditLog.event_type == "budget.reservation_reconciled",
+                )
+            )
+            assert len(list(audit_res.all())) == 1
             b_row = await db.scalar(select(Budget).where(Budget.id == budget_id))
             assert b_row is not None
             assert await get_budget_spend(db, b_row, now=t_expired) == Decimal("0.60000000")
@@ -1015,6 +1079,7 @@ async def test_postgres_live_uncertain_reconciliation_and_budget_race() -> None:
                     db,
                     request_token=tok2,
                     outcome="released",
+                    operator="ops@tokenguard.io",
                     now=t_expired + timedelta(seconds=35),
                 )
                 return out.updated_reservations

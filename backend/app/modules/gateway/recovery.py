@@ -10,6 +10,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import BudgetReservation, GatewayIdempotencyRecord, UsageLog
+from app.modules.audit.service import record_audit_event
 from app.modules.budgets.service import (
     _get_sqlite_user_lock,
     _is_postgresql,
@@ -131,6 +132,7 @@ async def _reconcile_uncertain_locked(
     *,
     request_token: str,
     outcome: Literal["finalized", "released"],
+    operator: str,
     quantized_cost: Decimal | None,
     normalized_currency: str | None,
     provider: str | None,
@@ -310,6 +312,28 @@ async def _reconcile_uncertain_locked(
             )
             idem_updated = int(idem_upd.rowcount or 0) > 0  # type: ignore[attr-defined]
 
+    if updated_reservations > 0:
+        audit_metadata: dict[str, object] = {
+            "request_token": request_token,
+            "reservation_ids": [str(rid) for rid in reservation_ids],
+            "outcome": outcome,
+            "reconciled_at": ref_now.isoformat(),
+            "operator": operator,
+            "reason": safe_reason,
+        }
+        if outcome == "finalized":
+            audit_metadata["actual_cost"] = str(quantized_cost)
+            audit_metadata["currency"] = normalized_currency
+            audit_metadata["usage_log_id"] = str(usage_log_id) if usage_log_id else None
+        await record_audit_event(
+            db,
+            event_type="budget.reservation_reconciled",
+            user_id=first_res.user_id,
+            resource_type="budget_reservation",
+            resource_id=request_token[:64],
+            metadata=audit_metadata,
+        )
+
     await db.commit()
     return OperatorReconciliationResult(
         request_token=request_token,
@@ -355,6 +379,7 @@ async def reconcile_uncertain_request(
     *,
     request_token: str,
     outcome: Literal["finalized", "released"],
+    operator: str,
     actual_cost: Decimal | None = None,
     currency: str = "USD",
     provider: str | None = None,
@@ -364,15 +389,21 @@ async def reconcile_uncertain_request(
 ) -> OperatorReconciliationResult:
     """Apply an explicit operator reconciliation decision to an uncertain gateway request.
 
+    - Requires an explicit operator attribution identifier (never fabricated).
     - outcome='finalized': confirms provider charge, records exact Decimal UsageLog once,
-      and transitions reservations uncertain -> finalized atomically.
-    - outcome='released': confirms no provider charge and transitions reservations
-      uncertain -> released atomically.
+      emits an atomic AuditLog entry, and transitions reservations uncertain -> finalized.
+    - outcome='released': confirms no provider charge, emits an atomic AuditLog entry,
+      and transitions reservations uncertain -> released.
     - Idempotent when repeated with the same outcome; rejects invalid/conflicting transitions.
     """
     token = request_token.strip()
     if not token:
         raise InvalidReconciliationInputError("request_token is required")
+    normalized_operator = operator.strip()
+    if not normalized_operator or len(normalized_operator) > 120:
+        raise InvalidReconciliationInputError(
+            "operator attribution identifier is required (1-120 characters)"
+        )
     if outcome not in ("finalized", "released"):
         raise InvalidReconciliationInputError("outcome must be 'finalized' or 'released'")
 
@@ -400,6 +431,7 @@ async def reconcile_uncertain_request(
             db,
             request_token=token,
             outcome=outcome,
+            operator=normalized_operator,
             quantized_cost=quantized_cost,
             normalized_currency=normalized_currency,
             provider=provider,
@@ -424,6 +456,7 @@ async def reconcile_uncertain_request(
             db,
             request_token=token,
             outcome=outcome,
+            operator=normalized_operator,
             quantized_cost=quantized_cost,
             normalized_currency=normalized_currency,
             provider=provider,

@@ -216,6 +216,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
                     db,
                     request_token=args.request_token,
                     outcome=args.outcome,
+                    operator=args.operator,
                     actual_cost=parsed_cost,
                     currency=args.currency,
                     provider=args.provider,
@@ -226,6 +227,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
                 print(
                     f"Uncertain request reconciliation ({status_note}): "
                     f"token={op_result.request_token}, outcome={op_result.outcome}, "
+                    f"operator={args.operator}, "
                     f"reservations_updated={op_result.updated_reservations}, "
                     f"usage_log_id={op_result.usage_log_id}, "
                     f"actual_cost={op_result.actual_cost}."
@@ -277,6 +279,11 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         choices=("finalized", "released"),
         help="Confirmed provider outcome: 'finalized' (charged) or 'released' (no charge)",
+    )
+    p_rec.add_argument(
+        "--operator",
+        required=True,
+        help="Operator identifier recorded for audit attribution (not cryptographic auth)",
     )
     p_rec.add_argument(
         "--actual-cost",
