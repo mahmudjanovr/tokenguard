@@ -2,8 +2,11 @@
 
 import uuid
 from datetime import datetime
+from decimal import Decimal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+from app.modules.providers.base import ProviderChatMessage, ProviderName, TokenUsage
 
 
 class GatewayKeyCreateRequest(BaseModel):
@@ -34,3 +37,30 @@ class GatewayKeyCreateResponse(GatewayKeyResponse):
     """Returned once upon key creation; raw_key cannot be retrieved again."""
 
     raw_key: str
+
+
+class GatewayChatRequest(BaseModel):
+    """Normalized Central AI Gateway chat completion request."""
+
+    provider: ProviderName
+    model: str = Field(min_length=1, max_length=128)
+    messages: list[ProviderChatMessage] = Field(min_length=1)
+    max_tokens: int | None = Field(default=None, ge=1)
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    credential_id: uuid.UUID | None = None
+
+
+class GatewayChatResponse(BaseModel):
+    """Normalized Central AI Gateway chat completion response with usage & cost telemetry."""
+
+    provider: str
+    model: str
+    content: str
+    finish_reason: str | None = None
+    usage: TokenUsage
+    usage_log_id: uuid.UUID
+    cost_amount: Decimal | None = None
+    cost_status: str
+    currency: str | None = None
+    latency_ms: int
+    provider_request_id: str | None = None
