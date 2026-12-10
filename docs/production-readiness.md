@@ -128,10 +128,36 @@ Maintain separate databases/branches and separate encryption keys (`SECRET_KEY`,
 
 ---
 
-## 5. Known Limitations & Post-1.0 Roadmap
+## 5. Gateway Idempotency, Atomic Budget Reservations & Recovery
+
+### 5.1 Idempotency Contract (`POST /api/v1/gateway/chat/completions`)
+- **Header & Format:** Optional `Idempotency-Key` header (1–128 chars matching `^[A-Za-z0-9._:/-]+$`; invalid values return **HTTP `400`**). Requests without the header preserve standard non-idempotent execution.
+- **Namespace Scoping:** Persisted in `gateway_idempotency_records` with `UNIQUE (gateway_key_id, idempotency_key)` so keys never collide across different gateway keys or users.
+- **Payload Hashing:** Deterministic SHA-256 over normalized `{provider, model, messages, max_tokens, temperature, credential_id}` only (never includes credentials, authorization headers, or transport metadata). Reusing a key with a different payload returns **HTTP `409 Conflict`**.
+- **Lifecycle & Replay:**
+  - `processing`: Active in-flight claim. Concurrent retries return **HTTP `409 Conflict`** (`X-Idempotency-Status: processing`).
+  - `completed`: Durably stores `GatewayChatResponse` (no secrets or prompts) and `usage_log_id`. Retries with the same payload return the stored `200` response with `Idempotency-Replayed: true` and `X-Idempotency-Status: completed`.
+  - `failed`: Definite non-timeout provider rejection (e.g., `400`, `401`, `429`, `502`). Retries replay the stored error status/message with `Idempotency-Replayed: true` without re-dispatching.
+  - `uncertain`: Recorded on `ProviderTimeoutError`, client cancellation/disconnect after dispatch, DB finalization failure after provider success, or lease expiration after `dispatched_at` was set. Retries return **HTTP `409 Conflict`** (`X-Idempotency-Status: uncertain`) and **never automatically redispatch** a potentially billable upstream call.
+- **Honest Execution Guarantee:** External AI providers do not support distributed two-phase commit; therefore TokenGuard guarantees **at-most-one upstream dispatch while an idempotency record is active** and **safe replay once a response is durably stored**, rather than claiming impossible end-to-end exactly-once provider execution across network partitions.
+- **Retention & Cleanup:** Records expire after `GATEWAY_IDEMPOTENCY_TTL_SECONDS` (default `86400`s) and processing leases expire after `GATEWAY_IDEMPOTENCY_LEASE_SECONDS` (default `120`s). Pre-dispatch crashes (`dispatched_at IS NULL`) can be safely reclaimed; post-dispatch crashes transition to `uncertain`.
+
+### 5.2 Atomic Budget Reservations (`budget_reservations`)
+- **Pre-Dispatch Locking:** Before provider dispatch, `reserve_budgets_preflight` locks applicable active `Budget` rows in deterministic `ORDER BY id ASC` using PostgreSQL `SELECT ... FOR UPDATE`, expires stale reservations for the current UTC period (`daily`, `weekly`, `monthly`), verifies `recorded_spend + active_reserved_spend + estimated_cost <= limit_amount` using exact `Decimal` (`Numeric(18, 8)`) arithmetic, inserts `active` `BudgetReservation` rows, and **commits immediately before calling the upstream provider** (no DB transaction or row lock is held open during network I/O).
+- **Atomic Settlement:** On provider success, `UsageLog` insertion, `BudgetReservation` transition (`active -> finalized`, guarded by `WHERE status = 'active'`), and `GatewayIdempotencyRecord` completion commit in a **single short DB transaction** — preventing double-counting, duplicate finalization, or late-response overwrites.
+- **Release & Crash Recovery:** Definite provider errors, timeouts, and cancellations release active reservations (`active -> released`, guarded by `WHERE status = 'active'`). If a worker crashes with `SIGKILL`, `expires_at` (`BUDGET_RESERVATION_LEASE_SECONDS`, default `180`s) guarantees abandoned reservations expire automatically on the next budget check or via `python -m app.cli reconcile-gateway`.
+- **Actual Cost > Estimate:** Because LLM output length is variable when `max_tokens` is omitted (default heuristic: `BUDGET_DEFAULT_ESTIMATED_OUTPUT_TOKENS=64`), actual settled cost can exceed the pre-flight estimate. Actual cost is recorded verbatim in `UsageLog.cost_amount` and `BudgetReservation.actual_amount`, immediately blocking subsequent requests if the hard-stop limit is now reached. Callers requiring tighter pre-flight bounds should pass explicit `max_tokens`.
+
+### 5.3 Redis Dependency & Fallback
+- **PostgreSQL Authority:** Both gateway idempotency and budget reservations are **100% PostgreSQL-backed** and do not depend on Redis for correctness.
+- **Redis Unavailability:** Rate-limit RPM/TPM counters use Redis (`CACHE_BACKEND=redis`). If Redis is temporarily unreachable, rate-limit checks log a structured `rate_limit_cache_unavailable` warning and fail open so PostgreSQL-enforced budgets and idempotency continue operating without crashing gateway traffic with `500` errors.
+
+---
+
+## 6. Known Limitations & Post-1.0 Roadmap
 
 | Priority | Item | Notes |
 | --- | --- | --- |
 | **Low / Post-1.0** | **JWT Revocation & Refresh Rotation** | Access tokens carry `jti` but have no server-side denylist or refresh flow; keep `ACCESS_TOKEN_EXPIRE_MINUTES` short (default `60`). |
-| **Low / Post-1.0** | **Pre-Dispatch Gateway Idempotency** | `Idempotency-Key` currently deduplicates `UsageLog` persistence after upstream dispatch; pre-dispatch response caching is a post-1.0 enhancement. |
 | **Low / Post-1.0** | **Streaming (SSE) & Ollama Adapter** | Gateway currently supports non-streaming completions across OpenAI, Gemini, Anthropic, and OpenRouter. |
+| **Low / Post-1.0** | **Strict Fail-Closed Rate-Limit Mode** | Rate limits currently fail open with warning logs if Redis is unreachable; an optional fail-closed toggle can be added if strict throttling is preferred over availability. |
