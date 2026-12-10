@@ -2,7 +2,7 @@
 
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Literal
 
@@ -103,6 +103,27 @@ async def reconcile_interrupted_gateway_state(
     )
 
 
+def _resolve_reconciled_event_time(reservations: list[BudgetReservation]) -> datetime:
+    """Resolve and validate the original UTC dispatch timestamp across a request's reservations."""
+    dispatched_times = [
+        _ensure_utc(res.dispatched_at) for res in reservations if res.dispatched_at is not None
+    ]
+    if dispatched_times:
+        if len(dispatched_times) != len(reservations):
+            raise InvalidReconciliationStateError(
+                "Inconsistent dispatch state across reservations for request_token"
+            )
+        earliest = min(dispatched_times)
+        latest = max(dispatched_times)
+        if latest - earliest > timedelta(seconds=1):
+            raise InvalidReconciliationStateError(
+                "Inconsistent dispatched_at timestamps across reservations for request_token"
+            )
+        return earliest
+
+    return min(_ensure_utc(res.created_at) for res in reservations)
+
+
 async def _reconcile_uncertain_locked(
     db: AsyncSession,
     *,
@@ -159,6 +180,12 @@ async def _reconcile_uncertain_locked(
             f"current reservation statuses={sorted(statuses)} (expected ['uncertain'])"
         )
 
+    try:
+        reconciled_event_time = _resolve_reconciled_event_time(reservations)
+    except InvalidReconciliationStateError:
+        await db.rollback()
+        raise
+
     # Lock linked idempotency record if request_token corresponds to its UUID.
     idem_uuid = _try_parse_uuid(request_token)
     idem_record: GatewayIdempotencyRecord | None = None
@@ -208,7 +235,7 @@ async def _reconcile_uncertain_locked(
                 cost_status="complete",
                 currency=normalized_currency,
                 status_code=200,
-                created_at=first_res.period_start,
+                created_at=reconciled_event_time,
             )
             db.add(reconciled_log)
             await db.flush()

@@ -599,6 +599,155 @@ async def test_operator_reconciliation_idempotency_validation_and_cli_parser(
         await factory.kw["bind"].dispose()  # type: ignore[union-attr]
 
 
+async def test_multi_budget_reconciliation_uses_dispatch_timestamp_when_monthly_sorts_first(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F1 regression: reconciled UsageLog must use dispatched_at, never monthly period_start."""
+    import uuid as _uuid
+
+    factory, user, gw_key, daily_budget = await _make_env(
+        tmp_path,
+        monkeypatch,
+        budget_limit=Decimal("1.00000000"),
+    )
+    t_dispatch = datetime(2026, 6, 15, 14, 30, 0, tzinfo=UTC)
+    t_reconcile = datetime(2026, 6, 15, 15, 0, 0, tzinfo=UTC)
+
+    try:
+        async with factory() as db:
+            monthly_budget = Budget(
+                user_id=user.id,
+                gateway_key_id=gw_key.id,
+                name="Monthly Cap",
+                period="monthly",
+                limit_amount=Decimal("50.00000000"),
+                hard_stop=True,
+                is_active=True,
+            )
+            db.add(monthly_budget)
+            await db.flush()
+
+            # Force monthly reservation UUID to sort strictly BEFORE daily reservation UUID.
+            monthly_res_id = _uuid.UUID("00000000-0000-4000-8000-000000000001")
+            daily_res_id = _uuid.UUID("ffffffff-ffff-4fff-8fff-ffffffffffff")
+            req_token = "f1-multi-budget-token"
+
+            db.add_all(
+                [
+                    BudgetReservation(
+                        id=monthly_res_id,
+                        budget_id=monthly_budget.id,
+                        user_id=user.id,
+                        gateway_key_id=gw_key.id,
+                        request_token=req_token,
+                        period="monthly",
+                        period_start=datetime(2026, 6, 1, 0, 0, 0, tzinfo=UTC),
+                        reserved_amount=Decimal("0.80000000"),
+                        status="uncertain",
+                        dispatched_at=t_dispatch,
+                        expires_at=t_dispatch + timedelta(seconds=180),
+                        created_at=t_dispatch,
+                        updated_at=t_dispatch,
+                    ),
+                    BudgetReservation(
+                        id=daily_res_id,
+                        budget_id=daily_budget.id,
+                        user_id=user.id,
+                        gateway_key_id=gw_key.id,
+                        request_token=req_token,
+                        period="daily",
+                        period_start=datetime(2026, 6, 15, 0, 0, 0, tzinfo=UTC),
+                        reserved_amount=Decimal("0.80000000"),
+                        status="uncertain",
+                        dispatched_at=t_dispatch,
+                        expires_at=t_dispatch + timedelta(seconds=180),
+                        created_at=t_dispatch,
+                        updated_at=t_dispatch,
+                    ),
+                ]
+            )
+            await db.commit()
+            await db.refresh(monthly_budget)
+
+        async with factory() as db:
+            out = await reconcile_uncertain_request(
+                db,
+                request_token=req_token,
+                outcome="finalized",
+                actual_cost=Decimal("0.80"),
+                currency="USD",
+                provider="openai",
+                model_name="gpt-4o-mini",
+                now=t_reconcile,
+            )
+            assert out.updated_reservations == 2
+            assert out.usage_log_id is not None
+
+            log = await db.scalar(select(UsageLog).where(UsageLog.id == out.usage_log_id))
+            assert log is not None
+            log_ts = (
+                log.created_at.replace(tzinfo=UTC)
+                if log.created_at.tzinfo is None
+                else log.created_at.astimezone(UTC)
+            )
+            assert log_ts == t_dispatch
+
+            # Both daily and monthly budgets MUST include the $0.80 reconciled charge!
+            assert await get_budget_spend(db, daily_budget, now=t_reconcile) == Decimal(
+                "0.80000000"
+            )
+            assert await get_budget_spend(db, monthly_budget, now=t_reconcile) == Decimal(
+                "0.80000000"
+            )
+            assert await get_budget_reserved_spend(db, daily_budget, now=t_reconcile) == Decimal(
+                "0.00000000"
+            )
+
+        # Inconsistent dispatched_at across reservations for one request must raise explicitly
+        async with factory() as db:
+            bad_tok = "f1-inconsistent-dispatch"
+            db.add_all(
+                [
+                    BudgetReservation(
+                        budget_id=monthly_budget.id,
+                        user_id=user.id,
+                        gateway_key_id=gw_key.id,
+                        request_token=bad_tok,
+                        period="monthly",
+                        period_start=datetime(2026, 6, 1, 0, 0, 0, tzinfo=UTC),
+                        reserved_amount=Decimal("0.50000000"),
+                        status="uncertain",
+                        dispatched_at=t_dispatch,
+                        expires_at=t_dispatch + timedelta(seconds=180),
+                    ),
+                    BudgetReservation(
+                        budget_id=daily_budget.id,
+                        user_id=user.id,
+                        gateway_key_id=gw_key.id,
+                        request_token=bad_tok,
+                        period="daily",
+                        period_start=datetime(2026, 6, 15, 0, 0, 0, tzinfo=UTC),
+                        reserved_amount=Decimal("0.50000000"),
+                        status="uncertain",
+                        dispatched_at=t_dispatch + timedelta(minutes=10),
+                        expires_at=t_dispatch + timedelta(seconds=180),
+                    ),
+                ]
+            )
+            await db.commit()
+            with pytest.raises(InvalidReconciliationStateError):
+                await reconcile_uncertain_request(
+                    db,
+                    request_token=bad_tok,
+                    outcome="finalized",
+                    actual_cost=Decimal("0.50"),
+                    now=t_reconcile,
+                )
+    finally:
+        await factory.kw["bind"].dispose()  # type: ignore[union-attr]
+
+
 @pytest.mark.skipif(
     not os.environ.get("TEST_POSTGRES_URL"),
     reason="TEST_POSTGRES_URL not set; skipping live PostgreSQL reconciliation race test",
