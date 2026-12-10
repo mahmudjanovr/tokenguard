@@ -787,7 +787,7 @@ async def finalize_budget_reservations(
     commit: bool = True,
     now: datetime | None = None,
 ) -> int:
-    """Finalize active reservations idempotently without overwriting terminal states."""
+    """Finalize active/uncertain reservations idempotently without overwriting terminal states."""
     if not reservation_ids:
         return 0
     ref_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
@@ -796,7 +796,7 @@ async def finalize_budget_reservations(
         update(BudgetReservation)
         .where(
             BudgetReservation.id.in_(list(reservation_ids)),
-            BudgetReservation.status == "active",
+            BudgetReservation.status.in_(("active", "uncertain")),
         )
         .values(
             status="finalized",

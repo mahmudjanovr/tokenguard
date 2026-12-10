@@ -302,14 +302,15 @@ async def complete_idempotency_record(
     commit: bool = True,
     now: datetime | None = None,
 ) -> bool:
-    """Store a completed replayable response atomically if the record is still processing."""
+    """Store a completed replayable response atomically if processing or unresolved uncertain."""
     ref_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
     serialized = response_payload.model_dump(mode="json")
     result = await db.execute(
         update(GatewayIdempotencyRecord)
         .where(
             GatewayIdempotencyRecord.id == record_id,
-            GatewayIdempotencyRecord.status == "processing",
+            GatewayIdempotencyRecord.status.in_(("processing", "uncertain")),
+            GatewayIdempotencyRecord.usage_log_id.is_(None),
         )
         .values(
             status="completed",

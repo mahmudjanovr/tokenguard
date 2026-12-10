@@ -81,3 +81,15 @@ class ProviderBadResponseError(ProviderError):
             error_code="malformed_response",
             status_code=502,
         )
+
+
+def is_definite_provider_rejection(exc: ProviderError) -> bool:
+    """Return True only when the upstream provider explicitly rejected the request (4xx/429).
+
+    Timeouts, 5xx responses, transport interruptions, and malformed 200 JSON responses are
+    treated conservatively as ambiguous/uncertain because the provider may have billed them.
+    """
+    return isinstance(
+        exc,
+        (ProviderAuthError, ProviderInvalidRequestError, ProviderRateLimitError),
+    )

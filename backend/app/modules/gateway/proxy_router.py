@@ -21,7 +21,11 @@ from app.modules.gateway.idempotency import (
     IdempotencyReplayError,
     InvalidIdempotencyKeyError,
 )
-from app.modules.gateway.proxy import NoActiveProviderCredentialError, execute_gateway_chat
+from app.modules.gateway.proxy import (
+    GatewaySettlementConflictError,
+    NoActiveProviderCredentialError,
+    execute_gateway_chat,
+)
 from app.modules.gateway.schemas import GatewayChatRequest, GatewayChatResponse
 from app.modules.providers.exceptions import ProviderError
 from app.modules.providers.service import EncryptionConfigError
@@ -70,6 +74,12 @@ async def gateway_chat_completions(
             status_code=status.HTTP_409_CONFLICT,
             detail=exc.detail,
             headers={"X-Idempotency-Status": exc.idempotency_status},
+        ) from exc
+    except GatewaySettlementConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+            headers={"X-Idempotency-Status": "reconciled"},
         ) from exc
     except IdempotencyReplayError as exc:
         raise HTTPException(

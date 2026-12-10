@@ -17,6 +17,7 @@ from app.modules.budgets.service import (
     estimate_request_cost,
     finalize_budget_reservations,
     mark_budget_reservations_dispatched,
+    mark_budget_reservations_uncertain,
     release_budget_reservations,
     reserve_budgets_preflight,
 )
@@ -35,7 +36,7 @@ from app.modules.gateway.idempotency import (
 from app.modules.gateway.schemas import GatewayChatRequest, GatewayChatResponse
 from app.modules.providers.adapters.registry import get_provider_adapter
 from app.modules.providers.base import ProviderChatRequest
-from app.modules.providers.exceptions import ProviderError, ProviderTimeoutError
+from app.modules.providers.exceptions import ProviderError, is_definite_provider_rejection
 from app.modules.providers.service import EncryptionConfigError
 from app.modules.rate_limits.service import (
     evaluate_rate_limits_preflight,
@@ -49,6 +50,10 @@ logger = logging.getLogger("tokenguard.gateway")
 
 class NoActiveProviderCredentialError(ValueError):
     """Raised when no active upstream credential is available for the requested provider."""
+
+
+class GatewaySettlementConflictError(Exception):
+    """Raised when a late provider response arrives after an operator already reconciled state."""
 
 
 async def _resolve_provider_credential(
@@ -219,53 +224,14 @@ async def execute_gateway_chat(
         temperature=payload.temperature,
     )
     usage_idem_token = (
-        build_usage_log_idempotency_token(idem_record_id) if idem_record_id is not None else None
+        build_usage_log_idempotency_token(idem_record_id)
+        if idem_record_id is not None
+        else f"gw-req:{request_token}"
     )
 
     started = time.perf_counter()
     try:
         provider_resp = await adapter.chat_completion(raw_api_key, provider_request)
-    except ProviderTimeoutError as exc:
-        latency_ms = max(0, int((time.perf_counter() - started) * 1000))
-        error_log = await record_usage(
-            db,
-            UsageRecordInput(
-                user_id=user_id,
-                gateway_key_id=gateway_key_id,
-                provider_credential_id=cred_id,
-                provider=payload.provider,
-                model_name=payload.model,
-                idempotency_key=usage_idem_token,
-                usage_source="missing",
-                request_status="error",
-                status_code=exc.status_code,
-                latency_ms=latency_ms,
-                created_at=now,
-            ),
-            commit=False,
-        )
-        if reservation_ids:
-            await release_budget_reservations(
-                db,
-                reservation_ids=reservation_ids,
-                reason="provider_timeout",
-                commit=False,
-                now=now,
-            )
-        if idem_record_id is not None:
-            await mark_idempotency_uncertain(
-                db,
-                record_id=idem_record_id,
-                usage_log_id=error_log.id,
-                error_detail=(
-                    "Upstream provider timed out; request outcome is uncertain and "
-                    "will not be automatically redispatched"
-                ),
-                commit=False,
-                now=now,
-            )
-        await db.commit()
-        raise
     except ProviderError as exc:
         latency_ms = max(0, int((time.perf_counter() - started) * 1000))
         error_log = await record_usage(
@@ -285,24 +251,48 @@ async def execute_gateway_chat(
             ),
             commit=False,
         )
-        if reservation_ids:
-            await release_budget_reservations(
-                db,
-                reservation_ids=reservation_ids,
-                reason=exc.error_code,
-                commit=False,
-                now=now,
-            )
-        if idem_record_id is not None:
-            await fail_idempotency_record(
-                db,
-                record_id=idem_record_id,
-                status_code=exc.status_code,
-                error_detail=exc.message,
-                usage_log_id=error_log.id,
-                commit=False,
-                now=now,
-            )
+        if is_definite_provider_rejection(exc):
+            if reservation_ids:
+                await release_budget_reservations(
+                    db,
+                    reservation_ids=reservation_ids,
+                    reason=exc.error_code,
+                    commit=False,
+                    now=now,
+                )
+            if idem_record_id is not None:
+                await fail_idempotency_record(
+                    db,
+                    record_id=idem_record_id,
+                    status_code=exc.status_code,
+                    error_detail=exc.message,
+                    usage_log_id=error_log.id,
+                    commit=False,
+                    now=now,
+                )
+        else:
+            # Ambiguous outcome (timeout, 5xx, transport error, malformed 200 JSON):
+            # preserve reserved budget capacity as uncertain until reconciled.
+            if reservation_ids:
+                await mark_budget_reservations_uncertain(
+                    db,
+                    reservation_ids=reservation_ids,
+                    reason=exc.error_code,
+                    commit=False,
+                    now=now,
+                )
+            if idem_record_id is not None:
+                await mark_idempotency_uncertain(
+                    db,
+                    record_id=idem_record_id,
+                    usage_log_id=error_log.id,
+                    error_detail=(
+                        f"Upstream provider outcome is uncertain ({exc.error_code}); "
+                        "request will not be automatically redispatched"
+                    ),
+                    commit=False,
+                    now=now,
+                )
         await db.commit()
         raise
     except BaseException as exc:
@@ -315,7 +305,7 @@ async def execute_gateway_chat(
         try:
             await db.rollback()
             if reservation_ids:
-                await release_budget_reservations(
+                await mark_budget_reservations_uncertain(
                     db,
                     reservation_ids=reservation_ids,
                     reason="interrupted",
@@ -344,7 +334,7 @@ async def execute_gateway_chat(
 
     latency_ms = max(0, int((time.perf_counter() - started) * 1000))
 
-    # 5. Atomically record usage, finalize budget reservations, and complete idempotency record
+    # 5. Atomically record usage, settle reservations (active/uncertain), and complete idempotency
     usage = provider_resp.usage
     try:
         usage_log = await record_usage(
@@ -372,7 +362,7 @@ async def execute_gateway_chat(
         )
 
         if reservation_ids:
-            await finalize_budget_reservations(
+            finalized_count = await finalize_budget_reservations(
                 db,
                 reservation_ids=reservation_ids,
                 usage_log_id=usage_log.id,
@@ -380,6 +370,11 @@ async def execute_gateway_chat(
                 commit=False,
                 now=now,
             )
+            if finalized_count != len(reservation_ids):
+                await db.rollback()
+                raise GatewaySettlementConflictError(
+                    "Budget reservation was already reconciled before late response arrived"
+                )
 
         response_payload = GatewayChatResponse(
             provider=provider_resp.provider,
@@ -396,7 +391,7 @@ async def execute_gateway_chat(
         )
 
         if idem_record_id is not None:
-            await complete_idempotency_record(
+            completed_ok = await complete_idempotency_record(
                 db,
                 record_id=idem_record_id,
                 usage_log_id=usage_log.id,
@@ -405,8 +400,15 @@ async def execute_gateway_chat(
                 commit=False,
                 now=now,
             )
+            if not completed_ok:
+                await db.rollback()
+                raise GatewaySettlementConflictError(
+                    "Idempotency record was already reconciled before late response arrived"
+                )
 
         await db.commit()
+    except GatewaySettlementConflictError:
+        raise
     except BaseException as exc:
         logger.warning(
             "gateway_finalization_failed provider=%s model=%s error_type=%s",
@@ -417,7 +419,7 @@ async def execute_gateway_chat(
         try:
             await db.rollback()
             if reservation_ids:
-                await release_budget_reservations(
+                await mark_budget_reservations_uncertain(
                     db,
                     reservation_ids=reservation_ids,
                     reason="finalization_failed",
