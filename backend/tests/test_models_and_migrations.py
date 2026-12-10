@@ -133,8 +133,11 @@ def test_alembic_upgrade_and_downgrade_sqlite(tmp_path: Path, monkeypatch: objec
             "provider_credentials",
             "model_pricing",
             "budgets",
+            "rate_limit_rules",
             "usage_logs",
             "audit_logs",
+            "gateway_idempotency_records",
+            "budget_reservations",
         }.issubset(tables)
     finally:
         sync_engine.dispose()
@@ -146,5 +149,7 @@ def test_alembic_upgrade_and_downgrade_sqlite(tmp_path: Path, monkeypatch: objec
         tables_after = set(inspect(sync_engine).get_table_names())
         assert "users" not in tables_after
         assert "gateway_keys" not in tables_after
+        assert "gateway_idempotency_records" not in tables_after
+        assert "budget_reservations" not in tables_after
     finally:
         sync_engine.dispose()

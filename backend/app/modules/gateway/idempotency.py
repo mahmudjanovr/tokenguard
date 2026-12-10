@@ -168,10 +168,11 @@ async def acquire_idempotency_claim(
 
         # Payload hash mismatch always returns HTTP 409 regardless of status.
         if existing.request_hash != request_hash:
+            existing_status = existing.status
             await db.rollback()
             raise IdempotencyConflictError(
                 reason="payload_mismatch",
-                idempotency_status=existing.status,
+                idempotency_status=existing_status,
                 detail="Idempotency-Key was already used with a different request payload",
             )
 
