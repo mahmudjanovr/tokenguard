@@ -26,7 +26,7 @@ TokenGuard/
 │   │   ├── core/             # Config guards, Neon-aware async DB, Redis/memory cache, security
 │   │   ├── db/               # SQLAlchemy 2.0 ORM models (8 tables)
 │   │   └── modules/          # auth, audit, gateway, providers, pricing, usage, rate_limits, budgets
-│   └── tests/                # 56 pytest tests (incl. live Neon PostgreSQL 18 integration test)
+│   └── tests/                # Full pytest suite (incl. live Neon PostgreSQL 18 integration test)
 ├── frontend/                 # Next.js 15 dark-first developer dashboard
 │   ├── src/
 │   │   ├── app/              # /, /usage, /providers, /gateway-keys, /rate-limits, /budgets, /pricing, /login, /register
@@ -109,6 +109,8 @@ docker build -t tokenguard-backend:latest backend/
 docker build --build-arg NEXT_PUBLIC_API_BASE_URL=https://api.example.com/api/v1 \
   -t tokenguard-frontend:latest frontend/
 ```
+
+> **Production Cookie & CSRF Requirement:** Browser sessions use `HttpOnly`, `SameSite=Lax`, `Secure` cookies paired with `Origin` + `X-Requested-With: XMLHttpRequest` CSRF validation. Deploy the frontend and backend under the **same origin** (recommended reverse proxy) or the **same registrable domain** (e.g., `app.example.com` + `api.example.com`) over HTTPS. See [`docs/production-readiness.md`](docs/production-readiness.md) for a reverse-proxy example.
 
 ---
 
