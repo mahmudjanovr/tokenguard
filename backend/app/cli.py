@@ -207,8 +207,9 @@ async def _run_cli(args: argparse.Namespace) -> int:
             if args.command == "reconcile-uncertain":
                 parsed_cost: Decimal | None = None
                 if args.actual_cost is not None:
+                    raw_cost = args.actual_cost.strip()
                     try:
-                        parsed_cost = Decimal(args.actual_cost)
+                        parsed_cost = Decimal(raw_cost)
                     except InvalidOperation as exc:
                         raise ValueError("actual-cost must be a valid decimal number") from exc
                 op_result = await reconcile_uncertain_request(

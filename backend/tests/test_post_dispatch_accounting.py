@@ -43,9 +43,11 @@ from app.modules.gateway.idempotency import (
 )
 from app.modules.gateway.proxy import GatewaySettlementConflictError, execute_gateway_chat
 from app.modules.gateway.recovery import (
+    InvalidReconciliationInputError,
     InvalidReconciliationStateError,
     reconcile_interrupted_gateway_state,
     reconcile_uncertain_request,
+    validate_reconciliation_cost,
 )
 from app.modules.gateway.schemas import GatewayChatRequest
 from app.modules.providers.base import ProviderChatMessage
@@ -744,6 +746,115 @@ async def test_multi_budget_reconciliation_uses_dispatch_timestamp_when_monthly_
                     actual_cost=Decimal("0.50"),
                     now=t_reconcile,
                 )
+    finally:
+        await factory.kw["bind"].dispose()  # type: ignore[union-attr]
+
+
+async def test_reconciliation_cost_validation_boundaries_and_zero_mutation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F2 regression: reject NaN, +/-Inf, negative, overflow, >8 decimals, and bad CLI costs."""
+    from app import cli as app_cli
+
+    # 1. Valid boundaries: zero and max Numeric(18, 8) value
+    assert validate_reconciliation_cost(Decimal("0")) == Decimal("0.00000000")
+    assert validate_reconciliation_cost(Decimal("9999999999.99999999")) == Decimal(
+        "9999999999.99999999"
+    )
+    assert validate_reconciliation_cost(Decimal("0.1234567800")) == Decimal("0.12345678")
+
+    # 2. Invalid values rejected before any DB access
+    invalid_costs = [
+        Decimal("NaN"),
+        Decimal("Infinity"),
+        Decimal("-Infinity"),
+        Decimal("-0.01"),
+        Decimal("10000000000"),
+        Decimal("10000000000.00000001"),
+        Decimal("0.000000001"),
+    ]
+    for bad in invalid_costs:
+        with pytest.raises(InvalidReconciliationInputError):
+            validate_reconciliation_cost(bad)
+
+    # 3. Verify invalid cost never mutates reservations or UsageLog in DB
+    factory, user, gw_key, budget = await _make_env(tmp_path, monkeypatch)
+    t0 = datetime(2026, 6, 15, 12, 0, 0, tzinfo=UTC)
+    tok = "f2-zero-mutation-tok"
+
+    try:
+        async with factory() as db:
+            db.add(
+                BudgetReservation(
+                    budget_id=budget.id,
+                    user_id=user.id,
+                    gateway_key_id=gw_key.id,
+                    request_token=tok,
+                    period="daily",
+                    period_start=datetime(2026, 6, 15, 0, 0, 0, tzinfo=UTC),
+                    reserved_amount=Decimal("0.50000000"),
+                    status="uncertain",
+                    dispatched_at=t0,
+                    expires_at=t0 + timedelta(seconds=180),
+                )
+            )
+            await db.commit()
+
+        for bad in invalid_costs:
+            async with factory() as db:
+                with pytest.raises(InvalidReconciliationInputError):
+                    await reconcile_uncertain_request(
+                        db,
+                        request_token=tok,
+                        outcome="finalized",
+                        actual_cost=bad,
+                        now=t0,
+                    )
+
+        # Reservation remains untouched 'uncertain' and zero UsageLogs were created
+        async with factory() as db:
+            row = await db.scalar(
+                select(BudgetReservation).where(BudgetReservation.request_token == tok)
+            )
+            assert row is not None and row.status == "uncertain"
+            logs = list((await db.scalars(select(UsageLog))).all())
+            assert len(logs) == 0
+
+        # Zero cost finalized succeeds cleanly
+        async with factory() as db:
+            zero_res = await reconcile_uncertain_request(
+                db,
+                request_token=tok,
+                outcome="finalized",
+                actual_cost=Decimal("0"),
+                now=t0,
+            )
+            assert zero_res.updated_reservations == 1
+            assert zero_res.actual_cost == Decimal("0.00000000")
+
+        # Malformed CLI values raise ValueError / InvalidReconciliationInputError cleanly
+        class _NoopEngine:
+            async def dispose(self) -> None:
+                return None
+
+        monkeypatch.setattr(app_cli, "AsyncSessionLocal", factory)
+        monkeypatch.setattr(app_cli, "engine", _NoopEngine())
+        parser = app_cli.build_parser()
+        for bad_cli in ("not-a-number", "NaN", "Infinity", "-5.00", "10000000000", "0.000000001"):
+            args = parser.parse_args(
+                [
+                    "reconcile-uncertain",
+                    "--request-token",
+                    tok,
+                    "--outcome",
+                    "finalized",
+                    "--actual-cost",
+                    bad_cli,
+                ]
+            )
+            with pytest.raises(ValueError):
+                await app_cli._run_cli(args)
     finally:
         await factory.kw["bind"].dispose()  # type: ignore[union-attr]
 

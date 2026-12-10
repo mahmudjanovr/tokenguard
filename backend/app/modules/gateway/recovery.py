@@ -21,6 +21,8 @@ from app.modules.gateway.idempotency import (
 )
 
 _COST_QUANTUM = Decimal("0.00000001")
+_MAX_COST_EXCLUSIVE = Decimal("10000000000")
+_MAX_FRACTIONAL_DIGITS = 8
 
 
 class ReconciliationNotFoundError(ValueError):
@@ -321,6 +323,33 @@ async def _reconcile_uncertain_locked(
     )
 
 
+def validate_reconciliation_cost(actual_cost: Decimal) -> Decimal:
+    """Validate an operator-supplied Decimal cost against Numeric(18, 8) accounting bounds.
+
+    Rejects non-Decimal values, NaN, +/-Infinity, negative amounts, values >= 10^10,
+    and values with more than 8 fractional decimal digits.
+    """
+    if not isinstance(actual_cost, Decimal):
+        raise InvalidReconciliationInputError("actual_cost must be a Decimal value")
+    if not actual_cost.is_finite():
+        raise InvalidReconciliationInputError(
+            "actual_cost must be a finite decimal number (NaN and Infinity are not allowed)"
+        )
+    if actual_cost < Decimal("0"):
+        raise InvalidReconciliationInputError("actual_cost cannot be negative")
+    if actual_cost >= _MAX_COST_EXCLUSIVE:
+        raise InvalidReconciliationInputError(
+            "actual_cost exceeds maximum representable Numeric(18, 8) limit (< 10000000000)"
+        )
+    normalized = actual_cost.normalize()
+    exponent = normalized.as_tuple().exponent
+    if isinstance(exponent, int) and exponent < -_MAX_FRACTIONAL_DIGITS:
+        raise InvalidReconciliationInputError(
+            f"actual_cost supports at most {_MAX_FRACTIONAL_DIGITS} decimal places"
+        )
+    return actual_cost.quantize(_COST_QUANTUM, rounding=ROUND_HALF_UP)
+
+
 async def reconcile_uncertain_request(
     db: AsyncSession,
     *,
@@ -354,12 +383,15 @@ async def reconcile_uncertain_request(
             raise InvalidReconciliationInputError(
                 "actual_cost is required when confirming a provider charge (outcome='finalized')"
             )
-        if actual_cost < Decimal("0"):
-            raise InvalidReconciliationInputError("actual_cost cannot be negative")
-        quantized_cost = actual_cost.quantize(_COST_QUANTUM, rounding=ROUND_HALF_UP)
+        quantized_cost = validate_reconciliation_cost(actual_cost)
         normalized_currency = currency.strip().upper()
         if len(normalized_currency) != 3 or not normalized_currency.isalpha():
             raise InvalidReconciliationInputError("currency must be a 3-letter ISO code")
+    elif actual_cost is not None:
+        raise InvalidReconciliationInputError(
+            "actual_cost must not be provided when confirming no provider charge "
+            "(outcome='released')"
+        )
 
     ref_now = _ensure_utc(now)
 
