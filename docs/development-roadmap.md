@@ -47,10 +47,14 @@
 - [x] GitHub Actions CI (Ruff, Mypy, Pytest, TypeScript, ESLint, frontend tests, Next.js production build)
 - [x] Complete `.env.example`, expanded `README.md`, and `docs/production-readiness.md`
 
-## Phase 6 — Post-Release Hardening & Future Extensions (Planned)
-- [ ] Auth endpoint brute-force rate limiting (`/auth/login`, `/auth/register`) & JWT revocation/refresh
-- [ ] Admin bootstrap & official pricing seed CLI
-- [ ] Security headers middleware & structured JSON request logging with `X-Request-ID`
-- [ ] Production `Dockerfile`s for backend & frontend
+## Phase 6 — Production Hardening (Completed)
+- [x] Auth endpoint per-IP brute-force rate limiting (`/auth/login`, `/auth/register`) with fail-closed production Redis guard
+- [x] HTTP security headers middleware (HSTS in production, CSP, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Permissions-Policy`) on both FastAPI and Next.js
+- [x] Secure admin bootstrap & idempotent pricing seed CLI (`python -m app.cli`)
+- [x] Production multi-stage non-root `Dockerfile`s for `backend/` and `frontend/` with health checks
+- [x] Structured JSON request logging & `X-Request-ID` propagation (strictly excluding secrets)
+
+## Post-1.0 Future Extensions (Planned)
+- [ ] JWT revocation denylist & refresh-token rotation
 - [ ] Streaming (SSE) gateway completions with token accounting
 - [ ] Ollama local provider adapter

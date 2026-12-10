@@ -88,6 +88,28 @@ npm run dev
 ```
 Dashboard URL: `http://localhost:3000`
 
+### 5. Bootstrap First Admin & Seed Model Pricing (CLI)
+```bash
+cd backend
+TOKENGUARD_ADMIN_PASSWORD='your-strong-12-char-password' \
+  python -m app.cli bootstrap-admin --email admin@example.com --full-name "Platform Admin"
+
+python -m app.cli seed-pricing \
+  --file seeds/pricing.example.json \
+  --actor-email admin@example.com
+```
+*(Or omit `TOKENGUARD_ADMIN_PASSWORD` to enter the password interactively via `getpass`.)*
+
+### 6. Production Docker Images
+```bash
+# Backend (non-root uid 1001, port 8000, healthcheck /api/v1/health)
+docker build -t tokenguard-backend:latest backend/
+
+# Frontend (Next.js standalone, non-root uid 1001, port 3000, healthcheck /login)
+docker build --build-arg NEXT_PUBLIC_API_BASE_URL=https://api.example.com/api/v1 \
+  -t tokenguard-frontend:latest frontend/
+```
+
 ---
 
 ## Using the Central AI Gateway
