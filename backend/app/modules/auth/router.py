@@ -7,9 +7,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import get_db
+from app.core.redis import CacheBackend
 from app.core.security import create_access_token
 from app.db.models import User
 from app.modules.auth.dependencies import SESSION_COOKIE_NAME, get_current_user
+from app.modules.auth.rate_limit import (
+    AuthRateLimitExceededError,
+    AuthRateLimitUnavailableError,
+    enforce_auth_rate_limit,
+    get_auth_cache,
+)
 from app.modules.auth.schemas import (
     TokenResponse,
     UserLoginRequest,
@@ -27,6 +34,11 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 
 
 def _client_ip(request: Request) -> str | None:
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        first_ip = forwarded.split(",")[0].strip()
+        if first_ip:
+            return first_ip
     return request.client.host if request.client is not None else None
 
 
@@ -39,11 +51,40 @@ def _client_ip(request: Request) -> str | None:
 async def register(
     payload: UserRegisterRequest,
     request: Request,
+    response: Response,
     db: Annotated[AsyncSession, Depends(get_db)],
+    cache: Annotated[CacheBackend, Depends(get_auth_cache)],
 ) -> User:
     """Register a user and return public profile without password hash."""
+    client_ip = _client_ip(request)
     try:
-        return await register_user(db, payload, ip_address=_client_ip(request))
+        rl_headers = await enforce_auth_rate_limit(
+            cache,
+            action="register",
+            ip_address=client_ip,
+        )
+    except AuthRateLimitExceededError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=str(exc),
+            headers={
+                "Retry-After": str(exc.retry_after_seconds),
+                "X-RateLimit-Limit": str(exc.limit),
+                "X-RateLimit-Remaining": "0",
+                "X-RateLimit-Reset": str(exc.retry_after_seconds),
+            },
+        ) from exc
+    except AuthRateLimitUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+
+    for header_name, header_val in rl_headers.items():
+        response.headers[header_name] = header_val
+
+    try:
+        return await register_user(db, payload, ip_address=client_ip)
     except DuplicateEmailError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -61,14 +102,42 @@ async def login(
     request: Request,
     response: Response,
     db: Annotated[AsyncSession, Depends(get_db)],
+    cache: Annotated[CacheBackend, Depends(get_auth_cache)],
 ) -> TokenResponse:
     """Verify credentials, set an HttpOnly session cookie, and return a signed JWT."""
+    client_ip = _client_ip(request)
+    try:
+        rl_headers = await enforce_auth_rate_limit(
+            cache,
+            action="login",
+            ip_address=client_ip,
+        )
+    except AuthRateLimitExceededError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=str(exc),
+            headers={
+                "Retry-After": str(exc.retry_after_seconds),
+                "X-RateLimit-Limit": str(exc.limit),
+                "X-RateLimit-Remaining": "0",
+                "X-RateLimit-Reset": str(exc.retry_after_seconds),
+            },
+        ) from exc
+    except AuthRateLimitUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+
+    for header_name, header_val in rl_headers.items():
+        response.headers[header_name] = header_val
+
     try:
         user = await authenticate_user(
             db,
             email=payload.email,
             password=payload.password,
-            ip_address=_client_ip(request),
+            ip_address=client_ip,
         )
     except InvalidCredentialsError as exc:
         raise HTTPException(

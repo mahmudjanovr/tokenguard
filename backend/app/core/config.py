@@ -31,6 +31,9 @@ class Settings(BaseSettings):
     SECRET_KEY: str = "change-me-in-production-use-a-long-random-secret"
     CREDENTIALS_ENCRYPTION_KEY: str = ""
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
+    AUTH_LOGIN_RATE_LIMIT_PER_MINUTE: int = 10
+    AUTH_REGISTER_RATE_LIMIT_PER_MINUTE: int = 5
+    AUTH_RATE_LIMIT_WINDOW_SECONDS: int = 60
 
     # PostgreSQL (production default; SQLite allowed only in development/testing)
     DATABASE_URL: str = "postgresql+asyncpg://tokenguard:tokenguard_dev_password@localhost:5432/tokenguard"
