@@ -9,8 +9,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.v1.router import api_router
 from app.core.config import settings
 from app.core.database import engine
-from app.core.middleware import SecurityHeadersMiddleware
+from app.core.logging import configure_logging
+from app.core.middleware import RequestObservabilityMiddleware, SecurityHeadersMiddleware
 from app.core.redis import close_cache_client
+
+configure_logging()
 
 
 @asynccontextmanager
@@ -32,6 +35,7 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.add_middleware(RequestObservabilityMiddleware)
 app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(
     CORSMiddleware,
@@ -44,6 +48,15 @@ app.add_middleware(
         "X-Request-ID",
         "X-API-Key",
         "Idempotency-Key",
+    ],
+    expose_headers=[
+        "X-Request-ID",
+        "X-RateLimit-Limit",
+        "X-RateLimit-Remaining",
+        "X-RateLimit-Reset",
+        "Retry-After",
+        "X-TokenGuard-Budget-Warning",
+        "X-TokenGuard-Budget-Exceeded",
     ],
 )
 
