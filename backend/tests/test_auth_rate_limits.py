@@ -121,9 +121,12 @@ async def test_login_and_register_http_429_and_headers(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify HTTP 429 + Retry-After on brute-force login and registration bursts."""
+    """Verify HTTP 429 + Retry-After on bursts and deterministic window reset without sleeps."""
+    clock = [1_800_000_010.0]
+    monkeypatch.setattr("app.modules.auth.rate_limit.time.time", lambda: clock[0])
     monkeypatch.setattr(settings, "AUTH_LOGIN_RATE_LIMIT_PER_MINUTE", 2)
     monkeypatch.setattr(settings, "AUTH_REGISTER_RATE_LIMIT_PER_MINUTE", 2)
+    monkeypatch.setattr(settings, "TRUSTED_PROXIES", ["10.0.0.0/8"])
 
     db_file = tmp_path / "auth_rl_test.db"
     engine = create_async_engine(
@@ -142,7 +145,7 @@ async def test_login_and_register_http_429_and_headers(
     app.dependency_overrides[get_db] = override_get_db
     app.dependency_overrides[get_auth_cache] = lambda: cache
     try:
-        with TestClient(app) as client:
+        with TestClient(app, client=("10.0.0.5", 50000)) as client:
             ip_headers = {"X-Forwarded-For": "203.0.113.42"}
             r1 = client.post(
                 "/api/v1/auth/register",
@@ -166,7 +169,7 @@ async def test_login_and_register_http_429_and_headers(
                 json={"email": "u3@tokenguard.io", "password": "VerySecurePassword123!"},
             )
             assert r3.status_code == 429
-            assert "Retry-After" in r3.headers
+            assert r3.headers["Retry-After"] == "50"
             assert r3.headers["X-RateLimit-Remaining"] == "0"
 
             # Brute-force login attempts from same IP hit 429 on 3rd attempt
@@ -184,15 +187,25 @@ async def test_login_and_register_http_429_and_headers(
                 json={"email": "u1@tokenguard.io", "password": "VerySecurePassword123!"},
             )
             assert blocked.status_code == 429
-            assert "Retry-After" in blocked.headers
+            assert blocked.headers["Retry-After"] == "50"
 
-            # Different IP can still log in legitimately
-            ok = client.post(
+            # Different forwarded client IP behind trusted proxy can still log in
+            ok_other_ip = client.post(
                 "/api/v1/auth/login",
                 headers={"X-Forwarded-For": "203.0.113.99"},
                 json={"email": "u1@tokenguard.io", "password": "VerySecurePassword123!"},
             )
-            assert ok.status_code == 200
+            assert ok_other_ip.status_code == 200
+
+            # Advancing deterministic clock to next minute window resets original IP
+            clock[0] += 60.0
+            ok_after_reset = client.post(
+                "/api/v1/auth/login",
+                headers=ip_headers,
+                json={"email": "u1@tokenguard.io", "password": "VerySecurePassword123!"},
+            )
+            assert ok_after_reset.status_code == 200
+            assert ok_after_reset.headers["X-RateLimit-Remaining"] == "1"
     finally:
         app.dependency_overrides.clear()
         await cache.aclose()
