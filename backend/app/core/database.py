@@ -1,9 +1,10 @@
 """Async SQLAlchemy database engine, session factory, and declarative base."""
 
 from collections.abc import AsyncGenerator
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from sqlalchemy import pool
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -15,7 +16,19 @@ from sqlalchemy.orm import DeclarativeBase
 from app.core.config import settings
 
 
-def normalize_database_url(raw_url: str) -> tuple[str, dict[str, Any]]:
+def is_pgbouncer_url(raw_url: str) -> bool:
+    """Detect Neon PgBouncer transaction-pooling hostnames (containing '-pooler.')."""
+    if not raw_url:
+        return False
+    hostname = (urlsplit(raw_url.strip()).hostname or "").lower()
+    return "-pooler." in hostname
+
+
+def normalize_database_url(
+    raw_url: str,
+    *,
+    use_pgbouncer: bool = False,
+) -> tuple[str, dict[str, Any]]:
     """Normalize SQLite or Neon/PostgreSQL URLs for async SQLAlchemy drivers.
 
     - Preserves SQLite URLs and sets ``check_same_thread=False``.
@@ -23,6 +36,8 @@ def normalize_database_url(raw_url: str) -> tuple[str, dict[str, Any]]:
     - Maps ``sslmode=require|verify-ca|verify-full`` to ``connect_args["ssl"] = "require"``
       and ``sslmode=disable`` to ``connect_args["ssl"] = False``.
     - Strips ``channel_binding`` and ``sslmode`` query parameters unsupported by ``asyncpg``.
+    - Disables ``asyncpg`` prepared-statement caching (``statement_cache_size=0``) when
+      targeting PgBouncer transaction pooling (explicit flag or Neon ``-pooler.`` hostname).
     - Never echoes raw URLs or credentials in raised exceptions.
     """
     stripped = raw_url.strip() if raw_url else ""
@@ -53,20 +68,67 @@ def normalize_database_url(raw_url: str) -> tuple[str, dict[str, Any]]:
             continue
         filtered_query.append((key, value))
 
+    if use_pgbouncer or is_pgbouncer_url(stripped):
+        connect_args["statement_cache_size"] = 0
+
     normalized = urlunsplit(
         (scheme, parts.netloc, parts.path, urlencode(filtered_query), parts.fragment)
     )
     return normalized, connect_args
 
 
-def build_async_engine(database_url: str, *, echo: bool = False) -> AsyncEngine:
-    """Create a configured async SQLAlchemy engine from a raw database URL."""
-    normalized_url, connect_args = normalize_database_url(database_url)
+def build_async_engine(
+    database_url: str,
+    *,
+    echo: bool = False,
+    use_pgbouncer: bool | None = None,
+    pool_mode: Literal["auto", "queue", "null"] | None = None,
+    pool_size: int | None = None,
+    max_overflow: int | None = None,
+    pool_recycle: int | None = None,
+    pool_timeout: int | None = None,
+) -> AsyncEngine:
+    """Create a configured async SQLAlchemy engine for SQLite, direct PG, or PgBouncer."""
+    pgbouncer_enabled = (
+        settings.DB_USE_PGBOUNCER if use_pgbouncer is None else use_pgbouncer
+    ) or is_pgbouncer_url(database_url)
+    normalized_url, connect_args = normalize_database_url(
+        database_url,
+        use_pgbouncer=pgbouncer_enabled,
+    )
     is_sqlite = normalized_url.startswith("sqlite")
+    if is_sqlite:
+        return create_async_engine(
+            normalized_url,
+            echo=echo,
+            pool_pre_ping=False,
+            connect_args=connect_args,
+        )
+
+    effective_mode = settings.DB_POOL_MODE if pool_mode is None else pool_mode
+    use_null_pool = effective_mode == "null" or (
+        effective_mode == "auto" and pgbouncer_enabled
+    )
+    if use_null_pool:
+        return create_async_engine(
+            normalized_url,
+            echo=echo,
+            poolclass=pool.NullPool,
+            connect_args=connect_args,
+        )
+
     return create_async_engine(
         normalized_url,
         echo=echo,
-        pool_pre_ping=not is_sqlite,
+        pool_pre_ping=True,
+        pool_size=settings.DB_POOL_SIZE if pool_size is None else pool_size,
+        max_overflow=settings.DB_MAX_OVERFLOW if max_overflow is None else max_overflow,
+        pool_recycle=(
+            settings.DB_POOL_RECYCLE_SECONDS if pool_recycle is None else pool_recycle
+        ),
+        pool_timeout=(
+            settings.DB_POOL_TIMEOUT_SECONDS if pool_timeout is None else pool_timeout
+        ),
         connect_args=connect_args,
     )
 

@@ -62,15 +62,55 @@ def test_normalize_database_url_rejects_invalid_without_leaking_secrets() -> Non
 
 
 async def test_build_async_engine_configures_neon_postgres() -> None:
-    """Verify build_async_engine normalizes Neon URLs to asyncpg with pool_pre_ping enabled."""
+    """Verify build_async_engine configures direct Neon URLs with QueuePool and pool_pre_ping."""
+    from sqlalchemy import pool
+
     engine = build_async_engine(
-        "postgresql://user:pass@ep-demo.neon.tech/neondb?sslmode=require&channel_binding=require"
+        "postgresql://user:pass@ep-demo.neon.tech/neondb?sslmode=require&channel_binding=require",
+        pool_size=7,
+        max_overflow=12,
+        pool_recycle=180,
     )
     try:
         assert engine.url.drivername == "postgresql+asyncpg"
         assert "sslmode" not in engine.url.query
         assert "channel_binding" not in engine.url.query
+        assert not isinstance(engine.pool, pool.NullPool)
         assert engine.pool._pre_ping is True
+        assert engine.pool.size() == 7  # type: ignore[attr-defined]
     finally:
         await engine.dispose()
+
+
+async def test_neon_pgbouncer_pooler_auto_detection_and_explicit_override() -> None:
+    """Verify Neon -pooler endpoints disable prepared-statement cache and use NullPool in auto."""
+    from sqlalchemy import pool
+
+    pooler_url = (
+        "postgresql://user:pass@ep-demo-pooler.us-east-2.aws.neon.tech/neondb"
+        "?sslmode=require&channel_binding=require"
+    )
+    normalized, connect_args = normalize_database_url(pooler_url)
+    assert normalized == "postgresql+asyncpg://user:pass@ep-demo-pooler.us-east-2.aws.neon.tech/neondb"
+    assert connect_args == {"ssl": "require", "statement_cache_size": 0}
+
+    # Auto mode selects NullPool for -pooler endpoints
+    pooler_engine = build_async_engine(pooler_url, pool_mode="auto")
+    try:
+        assert isinstance(pooler_engine.pool, pool.NullPool)
+    finally:
+        await pooler_engine.dispose()
+
+    # Non-Neon PgBouncer host with explicit use_pgbouncer=True
+    custom_url = "postgresql://user:pass@pgbouncer.internal:6432/tokenguard?sslmode=require"
+    _, custom_args = normalize_database_url(custom_url, use_pgbouncer=True)
+    assert custom_args == {"ssl": "require", "statement_cache_size": 0}
+
+    # Explicit pool_mode="queue" keeps QueuePool even with use_pgbouncer=True
+    queue_engine = build_async_engine(custom_url, use_pgbouncer=True, pool_mode="queue")
+    try:
+        assert not isinstance(queue_engine.pool, pool.NullPool)
+        assert queue_engine.pool._pre_ping is True
+    finally:
+        await queue_engine.dispose()
 

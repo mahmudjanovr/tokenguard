@@ -80,7 +80,10 @@ async def run_async_migrations() -> None:
     """Create an async engine and run migrations."""
     section = dict(config.get_section(config.config_ini_section, {}))
     raw_url = section.get("sqlalchemy.url") or config.get_main_option("sqlalchemy.url") or ""
-    normalized_url, connect_args = normalize_database_url(raw_url)
+    normalized_url, connect_args = normalize_database_url(
+        raw_url,
+        use_pgbouncer=settings.DB_USE_PGBOUNCER,
+    )
     section["sqlalchemy.url"] = normalized_url
     if config.get_main_option("tokenguard_ssl_require") == "1":
         connect_args["ssl"] = "require"

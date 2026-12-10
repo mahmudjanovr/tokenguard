@@ -39,6 +39,12 @@ class Settings(BaseSettings):
 
     # PostgreSQL (production default; SQLite allowed only in development/testing)
     DATABASE_URL: str = "postgresql+asyncpg://tokenguard:tokenguard_dev_password@localhost:5432/tokenguard"
+    DB_POOL_MODE: Literal["auto", "queue", "null"] = "auto"
+    DB_USE_PGBOUNCER: bool = False
+    DB_POOL_SIZE: int = 5
+    DB_MAX_OVERFLOW: int = 10
+    DB_POOL_RECYCLE_SECONDS: int = 300
+    DB_POOL_TIMEOUT_SECONDS: int = 30
 
     # Cache / Rate-limit backend (Redis default; memory only in dev/test)
     CACHE_BACKEND: Literal["redis", "memory"] = "redis"
