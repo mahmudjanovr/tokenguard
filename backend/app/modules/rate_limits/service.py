@@ -1,10 +1,12 @@
 """Redis/in-memory backed RPM and TPM rate-limit management and enforcement."""
 
+import logging
 import time
 import uuid
 from dataclasses import dataclass
 from typing import Literal
 
+from redis.exceptions import RedisError
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -15,6 +17,8 @@ from app.modules.rate_limits.schemas import (
     RateLimitRuleCreateRequest,
     RateLimitRuleUpdateRequest,
 )
+
+logger = logging.getLogger("tokenguard.rate_limits")
 
 _WINDOW_SECONDS = 60
 _WINDOW_TTL_BUFFER_SECONDS = 5
@@ -285,56 +289,64 @@ async def evaluate_rate_limits_preflight(
     bucket, reset_seconds = _minute_bucket(now_ts)
     ttl_seconds = _WINDOW_SECONDS + _WINDOW_TTL_BUFFER_SECONDS
 
-    # 1. Pre-check TPM and RPM ceilings before mutating any counter
-    for rule in rules:
-        if rule.tpm_limit is not None:
-            raw_tpm = await cache.get(_tpm_key(rule.id, bucket))
-            current_tpm = int(raw_tpm) if raw_tpm is not None else 0
-            if current_tpm >= rule.tpm_limit:
-                raise RateLimitExceededError(
-                    rule_id=rule.id,
-                    rule_name=rule.name,
-                    metric="tpm",
-                    limit=rule.tpm_limit,
-                    current=current_tpm,
-                    retry_after_seconds=reset_seconds,
-                )
-        if rule.rpm_limit is not None:
-            raw_rpm = await cache.get(_rpm_key(rule.id, bucket))
-            current_rpm = int(raw_rpm) if raw_rpm is not None else 0
-            if current_rpm >= rule.rpm_limit:
+    try:
+        # 1. Pre-check TPM and RPM ceilings before mutating any counter
+        for rule in rules:
+            if rule.tpm_limit is not None:
+                raw_tpm = await cache.get(_tpm_key(rule.id, bucket))
+                current_tpm = int(raw_tpm) if raw_tpm is not None else 0
+                if current_tpm >= rule.tpm_limit:
+                    raise RateLimitExceededError(
+                        rule_id=rule.id,
+                        rule_name=rule.name,
+                        metric="tpm",
+                        limit=rule.tpm_limit,
+                        current=current_tpm,
+                        retry_after_seconds=reset_seconds,
+                    )
+            if rule.rpm_limit is not None:
+                raw_rpm = await cache.get(_rpm_key(rule.id, bucket))
+                current_rpm = int(raw_rpm) if raw_rpm is not None else 0
+                if current_rpm >= rule.rpm_limit:
+                    raise RateLimitExceededError(
+                        rule_id=rule.id,
+                        rule_name=rule.name,
+                        metric="rpm",
+                        limit=rule.rpm_limit,
+                        current=current_rpm,
+                        retry_after_seconds=reset_seconds,
+                    )
+
+        # 2. Atomically increment RPM counters and enforce concurrency-safe ceiling
+        tightest_limit: int | None = None
+        tightest_remaining: int | None = None
+        for rule in rules:
+            if rule.rpm_limit is None:
+                continue
+            key = _rpm_key(rule.id, bucket)
+            count = await cache.incr(key, 1)
+            if count == 1:
+                await cache.expire(key, ttl_seconds)
+            if count > rule.rpm_limit:
                 raise RateLimitExceededError(
                     rule_id=rule.id,
                     rule_name=rule.name,
                     metric="rpm",
                     limit=rule.rpm_limit,
-                    current=current_rpm,
+                    current=count,
                     retry_after_seconds=reset_seconds,
                 )
-
-    # 2. Atomically increment RPM counters and enforce concurrency-safe ceiling
-    tightest_limit: int | None = None
-    tightest_remaining: int | None = None
-    for rule in rules:
-        if rule.rpm_limit is None:
-            continue
-        key = _rpm_key(rule.id, bucket)
-        count = await cache.incr(key, 1)
-        if count == 1:
-            await cache.expire(key, ttl_seconds)
-        if count > rule.rpm_limit:
-            raise RateLimitExceededError(
-                rule_id=rule.id,
-                rule_name=rule.name,
-                metric="rpm",
-                limit=rule.rpm_limit,
-                current=count,
-                retry_after_seconds=reset_seconds,
-            )
-        remaining = max(0, rule.rpm_limit - count)
-        if tightest_remaining is None or remaining < tightest_remaining:
-            tightest_remaining = remaining
-            tightest_limit = rule.rpm_limit
+            remaining = max(0, rule.rpm_limit - count)
+            if tightest_remaining is None or remaining < tightest_remaining:
+                tightest_remaining = remaining
+                tightest_limit = rule.rpm_limit
+    except (RedisError, OSError) as exc:
+        logger.warning(
+            "rate_limit_cache_unavailable_preflight error_type=%s rules_checked=%d",
+            type(exc).__name__,
+            len(rules),
+        )
+        return RateLimitCheckResult(rules_checked=len(rules))
 
     return RateLimitCheckResult(
         rules_checked=len(rules),
@@ -361,10 +373,17 @@ async def record_rate_limit_tokens(
         return
     bucket, _ = _minute_bucket(now_ts)
     ttl_seconds = _WINDOW_SECONDS + _WINDOW_TTL_BUFFER_SECONDS
-    for rule in rules:
-        if rule.tpm_limit is None:
-            continue
-        key = _tpm_key(rule.id, bucket)
-        new_total = await cache.incr(key, tokens)
-        if new_total == tokens:
-            await cache.expire(key, ttl_seconds)
+    try:
+        for rule in rules:
+            if rule.tpm_limit is None:
+                continue
+            key = _tpm_key(rule.id, bucket)
+            new_total = await cache.incr(key, tokens)
+            if new_total == tokens:
+                await cache.expire(key, ttl_seconds)
+    except (RedisError, OSError) as exc:
+        logger.warning(
+            "rate_limit_cache_unavailable_record_tokens error_type=%s rules_checked=%d",
+            type(exc).__name__,
+            len(rules),
+        )

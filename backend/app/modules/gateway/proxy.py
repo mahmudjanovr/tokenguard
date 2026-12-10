@@ -1,5 +1,6 @@
 """Central AI Gateway orchestration: idempotency, rate limits, budget reservations, and usage."""
 
+import logging
 import time
 import uuid
 from datetime import datetime
@@ -41,6 +42,8 @@ from app.modules.rate_limits.service import (
 )
 from app.modules.usage.schemas import UsageRecordInput
 from app.modules.usage.service import record_usage
+
+logger = logging.getLogger("tokenguard.gateway")
 
 
 class NoActiveProviderCredentialError(ValueError):
@@ -287,7 +290,13 @@ async def execute_gateway_chat(
             )
         await db.commit()
         raise
-    except BaseException:
+    except BaseException as exc:
+        logger.warning(
+            "gateway_dispatch_interrupted provider=%s model=%s error_type=%s",
+            payload.provider,
+            payload.model,
+            type(exc).__name__,
+        )
         try:
             await db.rollback()
             if reservation_ids:
@@ -311,8 +320,11 @@ async def execute_gateway_chat(
                 )
             if reservation_ids or idem_record_id is not None:
                 await db.commit()
-        except Exception:
-            pass
+        except Exception as cleanup_exc:
+            logger.warning(
+                "gateway_dispatch_interrupted_cleanup_failed error_type=%s",
+                type(cleanup_exc).__name__,
+            )
         raise
 
     latency_ms = max(0, int((time.perf_counter() - started) * 1000))
@@ -380,7 +392,13 @@ async def execute_gateway_chat(
             )
 
         await db.commit()
-    except BaseException:
+    except BaseException as exc:
+        logger.warning(
+            "gateway_finalization_failed provider=%s model=%s error_type=%s",
+            payload.provider,
+            payload.model,
+            type(exc).__name__,
+        )
         try:
             await db.rollback()
             if reservation_ids:
@@ -404,8 +422,11 @@ async def execute_gateway_chat(
                 )
             if reservation_ids or idem_record_id is not None:
                 await db.commit()
-        except Exception:
-            pass
+        except Exception as cleanup_exc:
+            logger.warning(
+                "gateway_finalization_cleanup_failed error_type=%s",
+                type(cleanup_exc).__name__,
+            )
         raise
 
     # 6. Record actual tokens into TPM rate-limit windows

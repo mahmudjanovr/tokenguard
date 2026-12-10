@@ -24,6 +24,7 @@ from app.core.database import AsyncSessionLocal, engine
 from app.core.security import hash_password
 from app.db.models import User
 from app.modules.audit.service import record_audit_event
+from app.modules.gateway.recovery import reconcile_interrupted_gateway_state
 from app.modules.pricing.schemas import ModelPricingCreateRequest
 from app.modules.pricing.service import (
     DuplicatePricingError,
@@ -186,6 +187,17 @@ async def _run_cli(args: argparse.Namespace) -> int:
                     f"{seed_result.skipped} skipped."
                 )
                 return 0
+
+            if args.command == "reconcile-gateway":
+                report = await reconcile_interrupted_gateway_state(db)
+                print(
+                    "Gateway reconciliation complete: "
+                    f"uncertain={report.idempotency_marked_uncertain}, "
+                    f"abandoned_pre_dispatch={report.idempotency_deleted_abandoned_pre_dispatch}, "
+                    f"expired_idempotency={report.idempotency_deleted_expired}, "
+                    f"expired_reservations={report.budget_reservations_expired}."
+                )
+                return 0
     finally:
         await engine.dispose()
     return 1
@@ -211,6 +223,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--actor-email",
         required=True,
         help="Email of an existing active admin account for audit attribution",
+    )
+
+    sub.add_parser(
+        "reconcile-gateway",
+        help="Reconcile abandoned gateway idempotency leases and expired budget reservations",
     )
     return parser
 
