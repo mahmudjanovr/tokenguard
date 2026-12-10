@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from alembic import context
 from app.core.config import settings
-from app.core.database import Base
+from app.core.database import Base, normalize_database_url
 from app.db import models as _models  # noqa: F401 - register ORM models for Alembic
 
 config = context.config
@@ -39,13 +39,14 @@ def _get_isolated_schema() -> str | None:
 
 def run_migrations_offline() -> None:
     """Run migrations in 'offline' mode."""
-    url = config.get_main_option("sqlalchemy.url")
+    raw_url = config.get_main_option("sqlalchemy.url") or ""
+    url, _ = normalize_database_url(raw_url)
     context.configure(
         url=url,
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
-        render_as_batch=_is_sqlite,
+        render_as_batch=url.startswith("sqlite"),
     )
 
     with context.begin_transaction():
@@ -77,8 +78,10 @@ def do_run_migrations(connection: Connection) -> None:
 
 async def run_async_migrations() -> None:
     """Create an async engine and run migrations."""
-    section = config.get_section(config.config_ini_section, {})
-    connect_args: dict[str, object] = {}
+    section = dict(config.get_section(config.config_ini_section, {}))
+    raw_url = section.get("sqlalchemy.url") or config.get_main_option("sqlalchemy.url") or ""
+    normalized_url, connect_args = normalize_database_url(raw_url)
+    section["sqlalchemy.url"] = normalized_url
     if config.get_main_option("tokenguard_ssl_require") == "1":
         connect_args["ssl"] = "require"
     connectable = async_engine_from_config(

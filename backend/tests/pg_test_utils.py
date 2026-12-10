@@ -3,11 +3,13 @@
 import re
 import secrets
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import urlsplit
 
 from sqlalchemy import event, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+
+from app.core.database import normalize_database_url
 
 _SCHEMA_NAME_RE = re.compile(r"^tokenguard_test_[0-9a-f]{12}$")
 
@@ -36,29 +38,10 @@ def normalize_asyncpg_url(raw_url: str) -> tuple[str, dict[str, Any]]:
         raise ValueError("PostgreSQL test URL is empty")
 
     parts = urlsplit(raw_url.strip())
-    if parts.scheme in ("postgres", "postgresql") or parts.scheme == "postgresql+asyncpg":
-        scheme = "postgresql+asyncpg"
-    else:
+    if parts.scheme not in ("postgres", "postgresql", "postgresql+asyncpg"):
         raise ValueError("Unsupported database URL scheme for PostgreSQL test")
 
-    connect_args: dict[str, Any] = {}
-    filtered_query: list[tuple[str, str]] = []
-    for key, value in parse_qsl(parts.query, keep_blank_values=True):
-        lowered = key.lower()
-        if lowered == "channel_binding":
-            continue
-        if lowered == "sslmode":
-            if value.lower() in ("require", "verify-ca", "verify-full"):
-                connect_args["ssl"] = "require"
-            elif value.lower() == "disable":
-                connect_args["ssl"] = False
-            continue
-        filtered_query.append((key, value))
-
-    normalized = urlunsplit(
-        (scheme, parts.netloc, parts.path, urlencode(filtered_query), parts.fragment)
-    )
-    return normalized, connect_args
+    return normalize_database_url(raw_url)
 
 
 def create_isolated_pg_engine(
