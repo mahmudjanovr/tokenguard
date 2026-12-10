@@ -75,6 +75,10 @@ class User(TimestampMixin, Base):
         back_populates="user",
         cascade="all, delete-orphan",
     )
+    rate_limit_rules: Mapped[list["RateLimitRule"]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
     audit_logs: Mapped[list["AuditLog"]] = relationship(back_populates="user")
 
 
@@ -101,6 +105,10 @@ class GatewayKey(TimestampMixin, Base):
 
     user: Mapped["User"] = relationship(back_populates="gateway_keys")
     budgets: Mapped[list["Budget"]] = relationship(back_populates="gateway_key")
+    rate_limit_rules: Mapped[list["RateLimitRule"]] = relationship(
+        back_populates="gateway_key",
+        cascade="all, delete-orphan",
+    )
 
 
 class ProviderCredential(TimestampMixin, Base):
@@ -225,6 +233,33 @@ class Budget(TimestampMixin, Base):
 
     user: Mapped["User"] = relationship(back_populates="budgets")
     gateway_key: Mapped["GatewayKey | None"] = relationship(back_populates="budgets")
+
+
+class RateLimitRule(TimestampMixin, Base):
+    """RPM and TPM rate-limit rules scoped to a user or specific gateway key."""
+
+    __tablename__ = "rate_limit_rules"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    gateway_key_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid,
+        ForeignKey("gateway_keys.id", ondelete="CASCADE"),
+        index=True,
+        nullable=True,
+    )
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    rpm_limit: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    tpm_limit: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+
+    user: Mapped["User"] = relationship(back_populates="rate_limit_rules")
+    gateway_key: Mapped["GatewayKey | None"] = relationship(back_populates="rate_limit_rules")
 
 
 class UsageLog(Base):
