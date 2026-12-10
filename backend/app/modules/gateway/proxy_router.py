@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
 from app.core.network import resolve_client_ip
 from app.core.redis import CacheBackend
-from app.modules.budgets.service import BudgetExceededError
+from app.modules.budgets.service import BudgetExceededError, UnsupportedBudgetCurrencyError
 from app.modules.gateway.dependencies import (
     GatewayAuthContext,
     get_gateway_cache,
@@ -106,6 +106,11 @@ async def gateway_chat_completions(
             status_code=status.HTTP_402_PAYMENT_REQUIRED,
             detail=str(exc),
             headers={"X-TokenGuard-Budget-Exceeded": exc.budget_name},
+        ) from exc
+    except UnsupportedBudgetCurrencyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
         ) from exc
     except NoActiveProviderCredentialError as exc:
         raise HTTPException(

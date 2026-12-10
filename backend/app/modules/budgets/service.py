@@ -26,6 +26,7 @@ from app.modules.providers.base import ProviderChatMessage
 
 _COST_QUANTUM = Decimal("0.00000001")
 _RATIO_QUANTUM = Decimal("0.0001")
+_SUPPORTED_BUDGET_CURRENCY = "USD"
 _SQLITE_USER_LOCKS: WeakValueDictionary[uuid.UUID, asyncio.Lock] = WeakValueDictionary()
 
 
@@ -35,6 +36,10 @@ class BudgetNotFoundError(ValueError):
 
 class BudgetOwnershipError(ValueError):
     """Raised when a referenced gateway key does not belong to the user."""
+
+
+class UnsupportedBudgetCurrencyError(ValueError):
+    """Raised when non-USD pricing is evaluated under the USD-only budget accounting contract."""
 
 
 class BudgetExceededError(Exception):
@@ -117,6 +122,7 @@ async def get_budget_spend(
         UsageLog.user_id == budget.user_id,
         UsageLog.cost_status == "complete",
         UsageLog.cost_amount.is_not(None),
+        UsageLog.currency == _SUPPORTED_BUDGET_CURRENCY,
         UsageLog.created_at >= period_start,
     ]
     if budget.gateway_key_id is not None:
@@ -496,6 +502,11 @@ async def estimate_request_cost(
     )
     if pricing is None:
         return Decimal("0").quantize(_COST_QUANTUM)
+    if pricing.currency.strip().upper() != _SUPPORTED_BUDGET_CURRENCY:
+        raise UnsupportedBudgetCurrencyError(
+            f"Unsupported pricing currency '{pricing.currency}': "
+            f"only {_SUPPORTED_BUDGET_CURRENCY} is supported for budget accounting"
+        )
 
     total_chars = sum(len(msg.content) for msg in messages)
     estimated_input_tokens = max(1, (total_chars + 3) // 4) + (4 * len(messages))

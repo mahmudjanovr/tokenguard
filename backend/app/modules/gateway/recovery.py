@@ -514,8 +514,10 @@ async def reconcile_uncertain_request(
             )
         quantized_cost = validate_reconciliation_cost(actual_cost)
         normalized_currency = currency.strip().upper()
-        if len(normalized_currency) != 3 or not normalized_currency.isalpha():
-            raise InvalidReconciliationInputError("currency must be a 3-letter ISO code")
+        if normalized_currency != "USD":
+            raise InvalidReconciliationInputError(
+                "Only USD currency is supported for budget reconciliation in this pilot release"
+            )
     elif actual_cost is not None:
         raise InvalidReconciliationInputError(
             "actual_cost must not be provided when confirming no provider charge "

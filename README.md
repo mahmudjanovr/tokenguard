@@ -138,9 +138,11 @@ curl -X POST http://localhost:8000/api/v1/gateway/chat/completions \
   - Replaying the same key + payload after completion returns the stored response with `Idempotency-Replayed: true` and `X-Idempotency-Status: completed` without re-invoking the upstream provider.
   - Reusing a key with a different payload, while a prior request is `processing`, or after an `uncertain` / `reconciled` outcome returns **HTTP `409 Conflict`** with `X-Idempotency-Status`.
 - **Atomic Budget Reservations & Post-Dispatch Integrity:** Before upstream dispatch, TokenGuard reserves estimated `Decimal` spend in PostgreSQL (`SELECT ... FOR UPDATE`), commits `dispatched_at` before network I/O, and atomically finalizes actual usage on success. Ambiguous post-dispatch outcomes (timeouts, `5xx`, malformed `200` JSON, transport errors, cancellations, or worker crashes after dispatch) transition reservations to `uncertain` so reserved capacity **stays counted against hard-stop budgets** until settled by a late `200 OK` or explicit operator reconciliation.
-- **Operational Reconciliation CLI:**
+- **Operational Reconciliation CLI (USD-only pilot accounting contract):**
   - Sweep expired leases: `python -m app.cli reconcile-gateway`
-  - Resolve an uncertain request: `python -m app.cli reconcile-uncertain --request-token <token> --outcome finalized --actual-cost 0.55 --currency USD` (or `--outcome released` when confirmed not charged).
+  - Discover unresolved uncertain requests (read-only): `python -m app.cli list-uncertain --limit 50`
+  - Preview reconciliation (strictly read-only): `python -m app.cli reconcile-uncertain --request-token <token> --outcome finalized --operator ops@example.com --actual-cost 0.55 --currency USD --dry-run`
+  - Apply reconciliation (emits atomic `AuditLog`): omit `--dry-run` (or use `--outcome released` when confirmed not charged).
 
 ---
 

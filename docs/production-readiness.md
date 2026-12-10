@@ -153,36 +153,42 @@ Maintain separate databases/branches and separate encryption keys (`SECRET_KEY`,
 - **Late Successful Response Settlement:** If a slow provider returns `200 OK` after recovery transitioned the request to `uncertain`, TokenGuard atomically settles `status IN ('active', 'uncertain') -> finalized`, inserts exactly one `UsageLog`, and completes the idempotency record in a single DB transaction. If an operator has already reconciled the reservation (`finalized` or `released`), settlement updates 0 rows, rolls back without inserting a duplicate `UsageLog`, and returns **HTTP `409 Conflict`** (`X-Idempotency-Status: reconciled`).
 - **Actual Cost > Estimate:** Because LLM output length is variable when `max_tokens` is omitted (default heuristic: `BUDGET_DEFAULT_ESTIMATED_OUTPUT_TOKENS=64`), actual settled cost can exceed the pre-flight estimate. Actual cost is recorded verbatim in `UsageLog.cost_amount` and `BudgetReservation.actual_amount`, immediately blocking subsequent requests if the hard-stop limit is now reached.
 
-### 5.3 Operator Reconciliation Procedure
+### 5.3 Operator Reconciliation Procedure & Audit Trail
 1. **Sweep stale leases (safe for cron / concurrent workers):**
    ```bash
    python -m app.cli reconcile-gateway
    ```
-   Expires un-dispatched stale leases and transitions dispatched stale leases to `uncertain` without ever auto-releasing potentially billed capacity.
-2. **Resolve an `uncertain` request after verifying upstream provider billing:**
-   - **Confirmed provider charge:**
-     ```bash
-     python -m app.cli reconcile-uncertain \
-       --request-token <request_token> \
-       --outcome finalized \
-       --actual-cost 0.55 \
-       --currency USD \
-       --provider openai \
-       --model gpt-4o-mini \
-       --reason provider_invoice_verified
-     ```
-     Atomically inserts/updates exactly one `UsageLog`, transitions reservations `uncertain -> finalized` (`reconciled_at=now`), and marks any linked idempotency record `reconciled`.
-   - **Confirmed no provider charge:**
-     ```bash
-     python -m app.cli reconcile-uncertain \
-       --request-token <request_token> \
-       --outcome released \
-       --reason provider_confirmed_no_charge
-     ```
-     Atomically transitions reservations `uncertain -> released` (`reconciled_at=now`), restoring budget capacity, and marks any linked idempotency record `reconciled`.
-   - Both operations use PostgreSQL `SELECT ... FOR UPDATE` row locks, are idempotent if repeated with the same outcome, and reject conflicting state transitions.
+   Expires un-dispatched stale leases (`dispatched_at IS NULL`) and transitions dispatched stale leases (`dispatched_at IS NOT NULL`) to `uncertain` without ever auto-releasing potentially billed capacity.
+2. **Discover unresolved `uncertain` requests (strictly read-only, never prints secrets or prompts):**
+   ```bash
+   python -m app.cli list-uncertain --limit 50 --offset 0
+   ```
+   Returns deterministic oldest-first JSON with `request_token`, `user_id`, `gateway_key_id`, `reservation_count`, `budget_ids`, `reserved_amount`, `dispatched_at`, and `age_seconds`.
+3. **Preview reconciliation impact (`--dry-run`, strictly read-only, zero DB writes):**
+   ```bash
+   python -m app.cli reconcile-uncertain \
+     --request-token <request_token> \
+     --outcome finalized \
+     --operator ops@example.com \
+     --actual-cost 0.55 \
+     --currency USD \
+     --reason provider_invoice_verified \
+     --dry-run
+   ```
+4. **Apply explicit operator reconciliation:**
+   - **Confirmed provider charge (`--outcome finalized`):** Omit `--dry-run`. Validates `actual_cost` strictly as a finite `Decimal` in `[0, 10000000000)` with at most 8 decimal places (rejecting `NaN`, `±Infinity`, negative, overflow, and excessive precision). Inserts or updates **exactly one** `UsageLog` attributed to the original UTC `dispatched_at` timestamp (so daily, weekly, and monthly budgets all include the charge), transitions reservations `uncertain -> finalized` (`reconciled_at=now`), marks any linked idempotency record `reconciled`, and writes an immutable `budget.reservation_reconciled` `AuditLog` entry — all in one atomic transaction.
+   - **Confirmed no provider charge (`--outcome released`):** Transitions reservations `uncertain -> released` (`reconciled_at=now`), restores budget capacity, marks any linked idempotency record `reconciled`, and emits an atomic `budget.reservation_reconciled` `AuditLog` entry.
+   - **Operator attribution limitation:** `--operator` is required and recorded in `AuditLog` for operational attribution, not cryptographic authentication; restrict CLI access via host/container RBAC.
+   - **Concurrency & Lock Ordering:** Both late provider settlement (`proxy.py`) and operator reconciliation (`recovery.py`) lock `budget_reservations` in deterministic `ORDER BY id ASC` (`SELECT ... FOR UPDATE`) before touching `usage_logs`, eliminating AB-BA deadlocks and guaranteeing strictly one winner with at most one `UsageLog` and one `AuditLog`.
 
-### 5.4 Redis Dependency & Fallback
+### 5.4 USD-Only Pilot Accounting Contract
+- **Budgets & Reconciliation Are USD-Only:** In this release, no currency-conversion subsystem is implemented. To prevent silent multi-currency summation errors:
+  - `get_budget_spend` filters strictly on `UsageLog.currency == "USD"`.
+  - `estimate_request_cost` rejects non-USD `ModelPricing` with `UnsupportedBudgetCurrencyError` (HTTP `400`).
+  - `reconcile_uncertain_request` rejects non-USD currencies with `InvalidReconciliationInputError`.
+- Multi-currency usage analytics (`/api/v1/usage/summary` `costs_by_currency`) remain separated by currency, but hard-stop budgets and operator reconciliation require USD pricing and USD costs.
+
+### 5.5 Redis Dependency & Fallback
 - **PostgreSQL Authority:** Both gateway idempotency and budget reservations are **100% PostgreSQL-backed** and do not depend on Redis for correctness.
 - **Redis Unavailability:** Rate-limit RPM/TPM counters use Redis (`CACHE_BACKEND=redis`). If Redis is temporarily unreachable, rate-limit checks log a structured `rate_limit_cache_unavailable` warning and fail open so PostgreSQL-enforced budgets and idempotency continue operating without crashing gateway traffic with `500` errors.
 

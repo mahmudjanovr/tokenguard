@@ -1463,3 +1463,88 @@ async def test_postgres_live_late_provider_success_vs_operator_reconciliation_ra
         async with admin_engine.begin() as conn:
             await conn.execute(text(f"DROP SCHEMA IF EXISTS {schema} CASCADE"))
         await admin_engine.dispose()
+
+
+async def test_usd_only_budget_and_reconciliation_currency_contract(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F3 regression: USD-only budget spend, estimation, and reconciliation never mix currencies."""
+    from app.modules.budgets.service import (
+        UnsupportedBudgetCurrencyError,
+        estimate_request_cost,
+    )
+
+    factory, user, gw_key, budget = await _make_env(tmp_path, monkeypatch)
+    t0 = datetime(2026, 6, 15, 12, 0, 0, tzinfo=UTC)
+
+    try:
+        async with factory() as db:
+            # 1. EUR pricing is rejected by estimate_request_cost instead of mixing into USD
+            db.add(
+                ModelPricing(
+                    provider="openai",
+                    model_name="gpt-eur-only",
+                    input_cost_per_million=Decimal("10.00000000"),
+                    output_cost_per_million=Decimal("20.00000000"),
+                    currency="EUR",
+                    pricing_unit="per_1m_tokens",
+                    effective_from=datetime(2026, 1, 1, tzinfo=UTC),
+                    is_active=True,
+                )
+            )
+            # 2. EUR UsageLog is NEVER silently summed into USD get_budget_spend
+            db.add_all(
+                [
+                    UsageLog(
+                        user_id=user.id,
+                        gateway_key_id=gw_key.id,
+                        provider="openai",
+                        model_name="gpt-4o-mini",
+                        usage_source="provider_reported",
+                        request_status="success",
+                        cost_amount=Decimal("0.25000000"),
+                        cost_status="complete",
+                        currency="USD",
+                        created_at=t0,
+                    ),
+                    UsageLog(
+                        user_id=user.id,
+                        gateway_key_id=gw_key.id,
+                        provider="openai",
+                        model_name="gpt-eur-only",
+                        usage_source="provider_reported",
+                        request_status="success",
+                        cost_amount=Decimal("9.00000000"),
+                        cost_status="complete",
+                        currency="EUR",
+                        created_at=t0,
+                    ),
+                ]
+            )
+            await db.commit()
+
+            assert await get_budget_spend(db, budget, now=t0) == Decimal("0.25000000")
+
+            with pytest.raises(UnsupportedBudgetCurrencyError):
+                await estimate_request_cost(
+                    db,
+                    provider="openai",
+                    model_name="gpt-eur-only",
+                    messages=[ProviderChatMessage(role="user", content="Hello")],
+                    now=t0,
+                )
+
+            # 3. Non-USD currency rejected by reconcile_uncertain_request
+            with pytest.raises(InvalidReconciliationInputError, match="Only USD"):
+                await reconcile_uncertain_request(
+                    db,
+                    request_token="any-token",
+                    outcome="finalized",
+                    operator="ops@tokenguard.io",
+                    actual_cost=Decimal("1.00"),
+                    currency="EUR",
+                    now=t0,
+                )
+    finally:
+        await factory.kw["bind"].dispose()  # type: ignore[union-attr]
