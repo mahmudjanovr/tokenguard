@@ -10,7 +10,11 @@ from app.api.v1.router import api_router
 from app.core.config import settings
 from app.core.database import engine
 from app.core.logging import configure_logging
-from app.core.middleware import RequestObservabilityMiddleware, SecurityHeadersMiddleware
+from app.core.middleware import (
+    CSRFProtectionMiddleware,
+    RequestObservabilityMiddleware,
+    SecurityHeadersMiddleware,
+)
 from app.core.redis import close_cache_client
 
 configure_logging()
@@ -35,6 +39,7 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.add_middleware(CSRFProtectionMiddleware)
 app.add_middleware(RequestObservabilityMiddleware)
 app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(
@@ -46,6 +51,7 @@ app.add_middleware(
         "Authorization",
         "Content-Type",
         "X-Request-ID",
+        "X-Requested-With",
         "X-API-Key",
         "Idempotency-Key",
     ],

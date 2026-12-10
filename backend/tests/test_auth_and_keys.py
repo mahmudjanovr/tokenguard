@@ -232,8 +232,14 @@ async def test_httponly_cookie_session_and_logout(tmp_path: Path) -> None:
             assert me.json()["email"] == "cookie@tokenguard.io"
             assert me.json()["is_admin"] is False
 
-            # Logout clears the cookie and subsequent /auth/me returns 401
-            logout_resp = client.post("/api/v1/auth/logout")
+            # Logout clears the cookie (with valid CSRF headers) and subsequent /auth/me returns 401
+            logout_resp = client.post(
+                "/api/v1/auth/logout",
+                headers={
+                    "Origin": "http://localhost:3000",
+                    "X-Requested-With": "XMLHttpRequest",
+                },
+            )
             assert logout_resp.status_code == 204
             assert client.get("/api/v1/auth/me").status_code == 401
     finally:

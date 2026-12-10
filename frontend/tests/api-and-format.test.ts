@@ -52,21 +52,35 @@ describe("apiFetch & buildQueryString", () => {
       const data = await apiFetch<{ status: string }>("/health", {}, "http://localhost:8000/api/v1");
       assert.deepEqual(data, { status: "ok" });
       assert.equal(capturedInit?.credentials, "include");
+      assert.equal(new Headers(capturedInit?.headers).get("X-Requested-With"), null);
 
-      globalThis.fetch = (async () =>
-        new Response(JSON.stringify({ detail: "Invalid email or password" }), {
+      globalThis.fetch = (async (_input: URL | RequestInfo, init?: RequestInit) => {
+        capturedInit = init;
+        return new Response(JSON.stringify({ detail: "Invalid email or password" }), {
           status: 401,
           headers: { "Content-Type": "application/json" },
-        })) as typeof fetch;
+        });
+      }) as typeof fetch;
 
       await assert.rejects(
         () => apiFetch("/auth/login", { method: "POST", body: "{}" }, "http://localhost:8000/api/v1"),
         (err: unknown) => err instanceof ApiError && err.status === 401 && err.detail === "Invalid email or password",
       );
+      assert.equal(
+        new Headers(capturedInit?.headers).get("X-Requested-With"),
+        "XMLHttpRequest",
+      );
 
-      globalThis.fetch = (async () => new Response(null, { status: 204 })) as typeof fetch;
+      globalThis.fetch = (async (_input: URL | RequestInfo, init?: RequestInit) => {
+        capturedInit = init;
+        return new Response(null, { status: 204 });
+      }) as typeof fetch;
       const empty = await apiFetch<void>("/auth/logout", { method: "POST" }, "http://localhost:8000/api/v1");
       assert.equal(empty, undefined);
+      assert.equal(
+        new Headers(capturedInit?.headers).get("X-Requested-With"),
+        "XMLHttpRequest",
+      );
     } finally {
       globalThis.fetch = originalFetch;
     }

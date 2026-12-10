@@ -7,15 +7,24 @@ from collections.abc import Awaitable, Callable
 
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
-from starlette.responses import Response
+from starlette.responses import JSONResponse, Response
 
 from app.core.config import settings
 from app.core.logging import log_http_request
 from app.core.network import resolve_client_ip
+from app.modules.auth.dependencies import SESSION_COOKIE_NAME
 
 _API_CSP = "default-src 'none'; frame-ancestors 'none'"
 _DOCS_PATHS = ("/docs", "/redoc", "/openapi.json")
 _SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_CSRF_EXEMPT_SUFFIXES = ("/auth/login", "/auth/register")
+_REQUIRED_CSRF_HEADER = "X-Requested-With"
+_REQUIRED_CSRF_VALUE = "XMLHttpRequest"
+
+
+def _normalize_origin(origin: str) -> str:
+    return origin.strip().rstrip("/").lower()
 
 
 def _resolve_request_id(raw: str | None) -> str:
@@ -24,6 +33,51 @@ def _resolve_request_id(raw: str | None) -> str:
         if _SAFE_REQUEST_ID_RE.match(candidate):
             return candidate
     return str(uuid.uuid4())
+
+
+class CSRFProtectionMiddleware(BaseHTTPMiddleware):
+    """Enforce Origin allowlist and X-Requested-With header on cookie-authenticated mutations."""
+
+    async def dispatch(
+        self,
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        if request.method.upper() not in _MUTATING_METHODS:
+            return await call_next(request)
+
+        if any(request.url.path.endswith(suffix) for suffix in _CSRF_EXEMPT_SUFFIXES):
+            return await call_next(request)
+
+        # Programmatic Bearer / X-API-Key requests are not vulnerable to cookie CSRF
+        auth_header = request.headers.get("authorization", "")
+        if auth_header.lower().startswith("bearer ") or request.headers.get("x-api-key"):
+            return await call_next(request)
+
+        # Only enforce browser CSRF checks when a session cookie is present
+        if SESSION_COOKIE_NAME not in request.cookies:
+            return await call_next(request)
+
+        origin = request.headers.get("origin")
+        allowed_origins = {_normalize_origin(o) for o in settings.BACKEND_CORS_ORIGINS}
+        if not origin or _normalize_origin(origin) not in allowed_origins:
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "CSRF validation failed: missing or untrusted Origin header"},
+            )
+
+        requested_with = request.headers.get(_REQUIRED_CSRF_HEADER)
+        if requested_with != _REQUIRED_CSRF_VALUE:
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "detail": (
+                        "CSRF validation failed: missing or invalid X-Requested-With header"
+                    )
+                },
+            )
+
+        return await call_next(request)
 
 
 class RequestObservabilityMiddleware(BaseHTTPMiddleware):
