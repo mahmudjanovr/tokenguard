@@ -88,9 +88,50 @@ Pair this with `APP_ENV=production`, `BACKEND_CORS_ORIGINS=https://tokenguard.ex
 
 ---
 
-## 3. Known Limitations & Post-1.0 Roadmap
+## 4. Database Pooling, Backup, PITR & Migration Recovery Runbook
+
+> **Verification Transparency:**
+> - **Verified:** Alembic `upgrade head` → `downgrade -1` → `upgrade head` on SQLite and live **Neon PostgreSQL 18.7** (`tokenguard-test` branch); unit tests for direct `QueuePool` and PgBouncer `-pooler.` `NullPool` + `statement_cache_size=0` (`backend/tests/test_database.py`).
+> - **Documented Only (Not Executed on Production):** Live Neon `-pooler` PgBouncer traffic testing, production PITR branch restores, and off-platform `pg_dump` restore drills. Execute a restore drill on a staging branch before public launch.
+
+### 4.1 Neon Direct vs. PgBouncer (`-pooler`) Connection Pooling
+- **Direct PostgreSQL / Neon Direct Endpoint:** `DB_POOL_MODE=auto` uses SQLAlchemy's `QueuePool` with `pool_pre_ping=True`, `DB_POOL_SIZE=5`, `DB_MAX_OVERFLOW=10`, `DB_POOL_RECYCLE_SECONDS=300`, `DB_POOL_TIMEOUT_SECONDS=30`.
+- **Neon Transaction Pooler (`-pooler.` hostname) or Custom PgBouncer (`DB_USE_PGBOUNCER=true`):** Automatically sets `connect_args["statement_cache_size"] = 0` (preventing `asyncpg` prepared-statement collisions) and selects `NullPool` in `DB_POOL_MODE=auto` so PgBouncer manages connection pooling externally.
+- **Alembic Migrations:** Always run `alembic upgrade head` against a **direct** PostgreSQL connection (not a transaction pooler) whenever possible, as DDL + advisory locks expect session affinity.
+
+### 4.2 Strict Environment Separation
+Maintain separate databases/branches and separate encryption keys (`SECRET_KEY`, `CREDENTIALS_ENCRYPTION_KEY`) for:
+1. **Development:** Local SQLite (`sqlite+aiosqlite`) or local Docker PostgreSQL.
+2. **Test (`tokenguard-test`):** Ephemeral `tokenguard_test_*` schemas only; never contains real user data.
+3. **Staging:** Dedicated Neon branch / PostgreSQL instance for pre-release migration & restore drills.
+4. **Production:** Isolated Neon production branch / PostgreSQL cluster; never referenced by `TEST_POSTGRES_URL`.
+
+### 4.3 Neon Backup, PITR & Retention Planning
+- **Point-in-Time Recovery (PITR):** Neon retains WAL history for a plan-dependent window (e.g., 24 hours on Free, up to 7–30 days on paid plans). Within that window, you can restore production to any exact timestamp or LSN by creating a restore branch in Neon without overwriting the current branch first.
+- **PITR Limitations:** History expires after the configured retention window, and Neon-native branches live inside the same cloud provider account.
+- **Off-Platform Logical Backups:** Schedule daily encrypted `pg_dump --format=custom` exports to independent object storage (e.g., S3/GCS with SSE-KMS) with a retention schedule (e.g., 7 daily, 4 weekly, 3 monthly). Remember that `provider_credentials.encrypted_api_key` is only decryptable with the matching `CREDENTIALS_ENCRYPTION_KEY` — back up key material separately in a secrets manager.
+
+### 4.4 Pre-Migration Checklist
+1. Confirm `alembic heads` shows a single linear head and matches the release artifact.
+2. Record the current production revision (`alembic current`) and UTC timestamp (for PITR targeting).
+3. Take a pre-migration snapshot / Neon restore branch (or `pg_dump`) of production.
+4. Dry-run `alembic upgrade head` against a staging branch cloned from production and verify `alembic check` reports no drift.
+5. Deploy backend release and run `alembic upgrade head` against a direct PostgreSQL URL.
+
+### 4.5 Safe Rollback & Recovery Validation
+- **Prefer Forward-Fix Migrations:** Downgrade scripts (`alembic downgrade -1`) can drop columns or tables (for example, downgrading `2843deb9fb11` removes Phase 3 usage/pricing columns and downgrading `a4b8c9d2e1f0` drops `rate_limit_rules`). For destructive schema regressions, restore from the pre-migration Neon PITR branch or logical dump instead of running a destructive downgrade on live data.
+- **Post-Recovery Validation Steps:**
+  1. Verify `alembic current` matches the expected revision.
+  2. Run read-only row-count sanity checks across `users`, `provider_credentials`, `gateway_keys`, `model_pricing`, `budgets`, `rate_limit_rules`, and `usage_logs`.
+  3. Confirm `GET /api/v1/health` returns `200 {"status": "ok"}`.
+  4. Verify an authenticated read-only call (`GET /api/v1/usage/summary` and `GET /api/v1/pricing`) succeeds without decryption or schema errors.
+
+---
+
+## 5. Known Limitations & Post-1.0 Roadmap
 
 | Priority | Item | Notes |
 | --- | --- | --- |
 | **Low / Post-1.0** | **JWT Revocation & Refresh Rotation** | Access tokens carry `jti` but have no server-side denylist or refresh flow; keep `ACCESS_TOKEN_EXPIRE_MINUTES` short (default `60`). |
+| **Low / Post-1.0** | **Pre-Dispatch Gateway Idempotency** | `Idempotency-Key` currently deduplicates `UsageLog` persistence after upstream dispatch; pre-dispatch response caching is a post-1.0 enhancement. |
 | **Low / Post-1.0** | **Streaming (SSE) & Ollama Adapter** | Gateway currently supports non-streaming completions across OpenAI, Gemini, Anthropic, and OpenRouter. |
