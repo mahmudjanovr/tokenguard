@@ -1,8 +1,9 @@
-"""Central AI Gateway orchestration: idempotency, rate limits, budgets, dispatch, and usage."""
+"""Central AI Gateway orchestration: idempotency, rate limits, budget reservations, and usage."""
 
 import time
 import uuid
 from datetime import datetime
+from decimal import Decimal
 
 import httpx
 from sqlalchemy import select
@@ -11,7 +12,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.redis import CacheBackend
 from app.core.security import decrypt_secret
 from app.db.models import ProviderCredential
-from app.modules.budgets.service import evaluate_budgets_preflight
+from app.modules.budgets.service import (
+    estimate_request_cost,
+    finalize_budget_reservations,
+    release_budget_reservations,
+    reserve_budgets_preflight,
+)
 from app.modules.gateway.dependencies import GatewayAuthContext
 from app.modules.gateway.idempotency import (
     acquire_idempotency_claim,
@@ -95,8 +101,9 @@ async def execute_gateway_chat(
     ip_address: str | None = None,
     http_client: httpx.AsyncClient | None = None,
     now: datetime | None = None,
+    estimated_cost_override: Decimal | None = None,
 ) -> tuple[GatewayChatResponse, dict[str, str]]:
-    """Run idempotency and pre-flight checks, forward to provider, and persist usage telemetry."""
+    """Run idempotency, rate-limit, and atomic budget reservation checks, then dispatch."""
     user_id = auth_ctx.user.id
     gateway_key_id = auth_ctx.gateway_key.id
 
@@ -120,6 +127,9 @@ async def execute_gateway_chat(
             }
         idem_record_id = claim.record_id
 
+    reservation_ids: list[uuid.UUID] = []
+    request_token = idem_record_id.hex if idem_record_id is not None else uuid.uuid4().hex
+
     try:
         # 1. Pre-flight rate-limit enforcement (RPM + current TPM)
         rl_result = await evaluate_rate_limits_preflight(
@@ -129,14 +139,29 @@ async def execute_gateway_chat(
             gateway_key_id=gateway_key_id,
         )
 
-        # 2. Pre-flight budget enforcement (hard-stop blocks; soft-alert emits warning header)
-        budget_result = await evaluate_budgets_preflight(
+        # 2. Estimate pre-flight cost and atomically reserve budget capacity
+        estimated_cost = (
+            estimated_cost_override
+            if estimated_cost_override is not None
+            else await estimate_request_cost(
+                db,
+                provider=payload.provider,
+                model_name=payload.model,
+                messages=payload.messages,
+                max_tokens=payload.max_tokens,
+                now=now,
+            )
+        )
+        budget_result = await reserve_budgets_preflight(
             db,
             user_id=user_id,
             gateway_key_id=gateway_key_id,
+            estimated_cost=estimated_cost,
             now=now,
             ip_address=ip_address,
+            request_token=request_token,
         )
+        reservation_ids = list(budget_result.reservation_ids)
 
         # 3. Resolve & decrypt active upstream provider credential strictly server-side
         cred = await _resolve_provider_credential(
@@ -154,8 +179,16 @@ async def execute_gateway_chat(
         elif db.in_transaction():
             await db.rollback()
     except BaseException:
-        if idem_record_id is not None:
+        if db.in_transaction():
             await db.rollback()
+        if reservation_ids:
+            await release_budget_reservations(
+                db,
+                reservation_ids=reservation_ids,
+                reason="pre_dispatch_failed",
+                now=now,
+            )
+        if idem_record_id is not None:
             await release_pre_dispatch_idempotency_record(db, record_id=idem_record_id)
         raise
 
@@ -191,7 +224,16 @@ async def execute_gateway_chat(
                 latency_ms=latency_ms,
                 created_at=now,
             ),
+            commit=False,
         )
+        if reservation_ids:
+            await release_budget_reservations(
+                db,
+                reservation_ids=reservation_ids,
+                reason="provider_timeout",
+                commit=False,
+                now=now,
+            )
         if idem_record_id is not None:
             await mark_idempotency_uncertain(
                 db,
@@ -201,8 +243,10 @@ async def execute_gateway_chat(
                     "Upstream provider timed out; request outcome is uncertain and "
                     "will not be automatically redispatched"
                 ),
+                commit=False,
                 now=now,
             )
+        await db.commit()
         raise
     except ProviderError as exc:
         latency_ms = max(0, int((time.perf_counter() - started) * 1000))
@@ -221,7 +265,16 @@ async def execute_gateway_chat(
                 latency_ms=latency_ms,
                 created_at=now,
             ),
+            commit=False,
         )
+        if reservation_ids:
+            await release_budget_reservations(
+                db,
+                reservation_ids=reservation_ids,
+                reason=exc.error_code,
+                commit=False,
+                now=now,
+            )
         if idem_record_id is not None:
             await fail_idempotency_record(
                 db,
@@ -229,13 +282,23 @@ async def execute_gateway_chat(
                 status_code=exc.status_code,
                 error_detail=exc.message,
                 usage_log_id=error_log.id,
+                commit=False,
                 now=now,
             )
+        await db.commit()
         raise
     except BaseException:
-        if idem_record_id is not None:
-            try:
-                await db.rollback()
+        try:
+            await db.rollback()
+            if reservation_ids:
+                await release_budget_reservations(
+                    db,
+                    reservation_ids=reservation_ids,
+                    reason="interrupted",
+                    commit=False,
+                    now=now,
+                )
+            if idem_record_id is not None:
                 await mark_idempotency_uncertain(
                     db,
                     record_id=idem_record_id,
@@ -243,15 +306,18 @@ async def execute_gateway_chat(
                         "Request was interrupted after upstream provider dispatch; "
                         "outcome is uncertain and will not be automatically redispatched"
                     ),
+                    commit=False,
                     now=now,
                 )
-            except Exception:
-                pass
+            if reservation_ids or idem_record_id is not None:
+                await db.commit()
+        except Exception:
+            pass
         raise
 
     latency_ms = max(0, int((time.perf_counter() - started) * 1000))
 
-    # 5. Record usage & calculate exact Decimal cost (Anthropic input_tokens excludes cached)
+    # 5. Atomically record usage, finalize budget reservations, and complete idempotency record
     usage = provider_resp.usage
     try:
         usage_log = await record_usage(
@@ -275,7 +341,18 @@ async def execute_gateway_chat(
                 input_includes_cached=(payload.provider != "anthropic"),
                 created_at=now,
             ),
+            commit=False,
         )
+
+        if reservation_ids:
+            await finalize_budget_reservations(
+                db,
+                reservation_ids=reservation_ids,
+                usage_log_id=usage_log.id,
+                actual_cost=usage_log.cost_amount,
+                commit=False,
+                now=now,
+            )
 
         response_payload = GatewayChatResponse(
             provider=provider_resp.provider,
@@ -298,12 +375,23 @@ async def execute_gateway_chat(
                 usage_log_id=usage_log.id,
                 response_payload=response_payload,
                 status_code=200,
+                commit=False,
                 now=now,
             )
+
+        await db.commit()
     except BaseException:
-        if idem_record_id is not None:
-            try:
-                await db.rollback()
+        try:
+            await db.rollback()
+            if reservation_ids:
+                await release_budget_reservations(
+                    db,
+                    reservation_ids=reservation_ids,
+                    reason="finalization_failed",
+                    commit=False,
+                    now=now,
+                )
+            if idem_record_id is not None:
                 await mark_idempotency_uncertain(
                     db,
                     record_id=idem_record_id,
@@ -311,10 +399,13 @@ async def execute_gateway_chat(
                         "Provider succeeded but response finalization failed; "
                         "outcome is uncertain and will not be automatically redispatched"
                     ),
+                    commit=False,
                     now=now,
                 )
-            except Exception:
-                pass
+            if reservation_ids or idem_record_id is not None:
+                await db.commit()
+        except Exception:
+            pass
         raise
 
     # 6. Record actual tokens into TPM rate-limit windows

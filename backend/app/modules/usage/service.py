@@ -61,7 +61,12 @@ async def _validate_usage_references(
             raise UsageOwnershipError("Gateway key is inactive or revoked")
 
 
-async def record_usage(db: AsyncSession, payload: UsageRecordInput) -> UsageLog:
+async def record_usage(
+    db: AsyncSession,
+    payload: UsageRecordInput,
+    *,
+    commit: bool = True,
+) -> UsageLog:
     """Record a token usage event idempotently with ownership checks and pricing snapshot."""
     if payload.idempotency_key is not None:
         existing = await db.scalar(
@@ -134,7 +139,10 @@ async def record_usage(db: AsyncSession, payload: UsageRecordInput) -> UsageLog:
     )
     db.add(entry)
     try:
-        await db.commit()
+        if commit:
+            await db.commit()
+        else:
+            await db.flush()
     except IntegrityError:
         await db.rollback()
         if payload.idempotency_key is not None:
@@ -147,7 +155,8 @@ async def record_usage(db: AsyncSession, payload: UsageRecordInput) -> UsageLog:
             if existing is not None:
                 return existing
         raise
-    await db.refresh(entry)
+    if commit:
+        await db.refresh(entry)
     return entry
 
 

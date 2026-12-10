@@ -414,3 +414,59 @@ class GatewayIdempotencyRecord(TimestampMixin, Base):
     response_payload: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     error_detail: Mapped[str | None] = mapped_column(Text, nullable=True)
 
+
+class BudgetReservation(TimestampMixin, Base):
+    """Pre-dispatch atomic spend reservation preventing concurrent budget overruns."""
+
+    __tablename__ = "budget_reservations"
+    __table_args__ = (
+        Index(
+            "ix_budget_res_budget_period_status",
+            "budget_id",
+            "period_start",
+            "status",
+            "expires_at",
+        ),
+        Index(
+            "ix_budget_res_status_expires",
+            "status",
+            "expires_at",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    budget_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("budgets.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    gateway_key_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid,
+        ForeignKey("gateway_keys.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+    )
+    request_token: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    period: Mapped[str] = mapped_column(String(16), nullable=False)
+    period_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    reserved_amount: Mapped[Decimal] = mapped_column(Numeric(18, 8), nullable=False)
+    actual_amount: Mapped[Decimal | None] = mapped_column(Numeric(18, 8), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), default="active", nullable=False)
+    usage_log_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid,
+        ForeignKey("usage_logs.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    release_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    finalized_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+

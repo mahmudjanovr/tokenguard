@@ -50,9 +50,11 @@ class Settings(BaseSettings):
     CACHE_BACKEND: Literal["redis", "memory"] = "redis"
     REDIS_URL: str = "redis://:tokenguard_redis_password@localhost:6379/0"
 
-    # Gateway idempotency
+    # Gateway idempotency & budget reservations
     GATEWAY_IDEMPOTENCY_TTL_SECONDS: int = 86400
     GATEWAY_IDEMPOTENCY_LEASE_SECONDS: int = 120
+    BUDGET_RESERVATION_LEASE_SECONDS: int = 180
+    BUDGET_DEFAULT_ESTIMATED_OUTPUT_TOKENS: int = 64
 
     @field_validator("BACKEND_CORS_ORIGINS", mode="before")
     @classmethod

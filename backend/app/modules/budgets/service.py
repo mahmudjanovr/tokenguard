@@ -1,14 +1,18 @@
-"""Budget CRUD, UTC period spend calculation, and pre-flight enforcement."""
+"""Budget CRUD, UTC period spend calculation, and atomic pre-flight reservations."""
 
+import asyncio
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
+from weakref import WeakValueDictionary
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import Budget, GatewayKey, UsageLog
+from app.core.config import settings
+from app.db.models import Budget, BudgetReservation, GatewayKey, UsageLog
 from app.modules.audit.service import record_audit_event
 from app.modules.budgets.schemas import (
     BudgetCreateRequest,
@@ -16,9 +20,13 @@ from app.modules.budgets.schemas import (
     BudgetStatus,
     BudgetUpdateRequest,
 )
+from app.modules.pricing.calculator import PricingRates, calculate_usage_cost
+from app.modules.pricing.service import get_applicable_pricing
+from app.modules.providers.base import ProviderChatMessage
 
 _COST_QUANTUM = Decimal("0.00000001")
 _RATIO_QUANTUM = Decimal("0.0001")
+_SQLITE_USER_LOCKS: WeakValueDictionary[uuid.UUID, asyncio.Lock] = WeakValueDictionary()
 
 
 class BudgetNotFoundError(ValueError):
@@ -439,3 +447,399 @@ async def evaluate_budgets_preflight(
         await db.commit()
 
     return BudgetCheckResult(budgets_checked=len(budgets), warnings=warnings)
+
+
+@dataclass(frozen=True)
+class BudgetReservationResult:
+    """Result of atomically reserving estimated spend across applicable budgets."""
+
+    budgets_checked: int
+    warnings: list[BudgetWarning]
+    reservation_ids: list[uuid.UUID]
+    request_token: str
+    estimated_cost: Decimal
+
+
+def _is_postgresql(db: AsyncSession) -> bool:
+    bind = db.get_bind()
+    return bind is not None and bind.dialect.name == "postgresql"
+
+
+def _get_sqlite_user_lock(user_id: uuid.UUID) -> asyncio.Lock:
+    lock = _SQLITE_USER_LOCKS.get(user_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _SQLITE_USER_LOCKS[user_id] = lock
+    return lock
+
+
+async def estimate_request_cost(
+    db: AsyncSession,
+    *,
+    provider: str,
+    model_name: str,
+    messages: Sequence[ProviderChatMessage],
+    max_tokens: int | None = None,
+    now: datetime | None = None,
+) -> Decimal:
+    """Estimate exact Decimal pre-flight request cost from configured ModelPricing.
+
+    Uses integer character heuristics for prompt tokens and max_tokens (or configured
+    default output tokens) for completion tokens. Returns 0 when no pricing row exists.
+    """
+    ref_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
+    pricing = await get_applicable_pricing(
+        db,
+        provider=provider.strip().lower(),
+        model_name=model_name.strip(),
+        at_time=ref_now,
+    )
+    if pricing is None:
+        return Decimal("0").quantize(_COST_QUANTUM)
+
+    total_chars = sum(len(msg.content) for msg in messages)
+    estimated_input_tokens = max(1, (total_chars + 3) // 4) + (4 * len(messages))
+    estimated_output_tokens = (
+        max_tokens
+        if max_tokens is not None
+        else max(0, settings.BUDGET_DEFAULT_ESTIMATED_OUTPUT_TOKENS)
+    )
+    rates = PricingRates(
+        input_cost_per_million=pricing.input_cost_per_million,
+        output_cost_per_million=pricing.output_cost_per_million,
+        cached_input_cost_per_million=pricing.cached_input_cost_per_million,
+        currency=pricing.currency,
+        pricing_unit=pricing.pricing_unit,
+    )
+    calc = calculate_usage_cost(
+        input_tokens=estimated_input_tokens,
+        output_tokens=estimated_output_tokens,
+        cached_input_tokens=0,
+        pricing=rates,
+        input_includes_cached=(provider.strip().lower() != "anthropic"),
+    )
+    if calc.cost_amount is None:
+        return Decimal("0").quantize(_COST_QUANTUM)
+    return _to_decimal(calc.cost_amount)
+
+
+async def get_budget_reserved_spend(
+    db: AsyncSession,
+    budget: Budget,
+    *,
+    now: datetime | None = None,
+) -> Decimal:
+    """Return exact Decimal sum of unexpired active reservations for a budget's current period."""
+    ref_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
+    period_start = get_period_start_utc(budget.period, ref_now)
+    raw_sum = await db.scalar(
+        select(func.sum(BudgetReservation.reserved_amount)).where(
+            BudgetReservation.budget_id == budget.id,
+            BudgetReservation.period_start == period_start,
+            BudgetReservation.status == "active",
+            BudgetReservation.expires_at > ref_now,
+        )
+    )
+    return _to_decimal(raw_sum)
+
+
+async def _reserve_budgets_locked(
+    db: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    gateway_key_id: uuid.UUID | None,
+    estimated_cost: Decimal,
+    ref_now: datetime,
+    ip_address: str | None,
+    request_token: str,
+    lease_seconds: int,
+) -> BudgetReservationResult:
+    scope_clause = (
+        or_(Budget.gateway_key_id.is_(None), Budget.gateway_key_id == gateway_key_id)
+        if gateway_key_id is not None
+        else Budget.gateway_key_id.is_(None)
+    )
+    # Deterministic ORDER BY Budget.id ASC prevents cross-budget deadlocks under FOR UPDATE.
+    stmt = (
+        select(Budget)
+        .where(
+            Budget.user_id == user_id,
+            Budget.is_active.is_(True),
+            scope_clause,
+        )
+        .order_by(Budget.id.asc())
+    )
+    if _is_postgresql(db):
+        stmt = stmt.with_for_update()
+
+    budgets = list((await db.scalars(stmt)).all())
+    if not budgets:
+        if db.in_transaction():
+            await db.rollback()
+        return BudgetReservationResult(
+            budgets_checked=0,
+            warnings=[],
+            reservation_ids=[],
+            request_token=request_token,
+            estimated_cost=estimated_cost,
+        )
+
+    expires_at = ref_now + timedelta(seconds=lease_seconds)
+    warnings: list[BudgetWarning] = []
+    created_reservations: list[BudgetReservation] = []
+
+    for budget in budgets:
+        period_start = get_period_start_utc(budget.period, ref_now)
+
+        # Explicitly expire stale reservations for this budget period before summing.
+        await db.execute(
+            update(BudgetReservation)
+            .where(
+                BudgetReservation.budget_id == budget.id,
+                BudgetReservation.period_start == period_start,
+                BudgetReservation.status == "active",
+                BudgetReservation.expires_at <= ref_now,
+            )
+            .values(
+                status="expired",
+                release_reason="lease_expired",
+                updated_at=ref_now,
+            )
+        )
+
+        recorded_spend = await get_budget_spend(db, budget, now=ref_now)
+        reserved_spend = await get_budget_reserved_spend(db, budget, now=ref_now)
+        effective_spend = _to_decimal(recorded_spend + reserved_spend)
+        projected_spend = _to_decimal(effective_spend + estimated_cost)
+        limit_amt = _to_decimal(budget.limit_amount)
+
+        if budget.hard_stop and (effective_spend >= limit_amt or projected_spend > limit_amt):
+            budget_id = budget.id
+            budget_name = budget.name
+            budget_period = budget.period
+            # Discard any tentative reservations added for earlier budgets in this loop.
+            await db.rollback()
+            await record_audit_event(
+                db,
+                event_type="budget.hard_stop_blocked",
+                user_id=user_id,
+                resource_type="budget",
+                resource_id=str(budget_id),
+                ip_address=ip_address,
+                metadata={
+                    "budget_name": budget_name,
+                    "period": budget_period,
+                    "current_spend": str(effective_spend),
+                    "estimated_cost": str(estimated_cost),
+                    "limit_amount": str(limit_amt),
+                },
+            )
+            await db.commit()
+            raise BudgetExceededError(
+                budget_id=budget_id,
+                budget_name=budget_name,
+                period=budget_period,
+                limit_amount=limit_amt,
+                current_spend=effective_spend,
+            )
+
+        ratio = (
+            (effective_spend / limit_amt).quantize(_RATIO_QUANTUM, rounding=ROUND_HALF_UP)
+            if limit_amt > Decimal("0")
+            else Decimal("0.0000")
+        )
+        exceeded_soft = effective_spend >= limit_amt or projected_spend > limit_amt
+        if ratio >= budget.soft_alert_ratio or exceeded_soft:
+            warnings.append(
+                BudgetWarning(
+                    budget_id=budget.id,
+                    budget_name=budget.name,
+                    period=budget.period,
+                    limit_amount=limit_amt,
+                    current_spend=effective_spend,
+                    utilization_ratio=ratio,
+                    exceeded_soft=exceeded_soft,
+                )
+            )
+            await record_audit_event(
+                db,
+                event_type="budget.exceeded_soft" if exceeded_soft else "budget.soft_alert",
+                user_id=user_id,
+                resource_type="budget",
+                resource_id=str(budget.id),
+                ip_address=ip_address,
+                metadata={
+                    "budget_name": budget.name,
+                    "period": budget.period,
+                    "current_spend": str(effective_spend),
+                    "estimated_cost": str(estimated_cost),
+                    "limit_amount": str(limit_amt),
+                    "utilization_ratio": str(ratio),
+                },
+            )
+
+        reservation = BudgetReservation(
+            budget_id=budget.id,
+            user_id=user_id,
+            gateway_key_id=gateway_key_id,
+            request_token=request_token,
+            period=budget.period,
+            period_start=period_start,
+            reserved_amount=estimated_cost,
+            status="active",
+            expires_at=expires_at,
+            created_at=ref_now,
+            updated_at=ref_now,
+        )
+        db.add(reservation)
+        created_reservations.append(reservation)
+
+    await db.commit()
+    return BudgetReservationResult(
+        budgets_checked=len(budgets),
+        warnings=warnings,
+        reservation_ids=[res.id for res in created_reservations],
+        request_token=request_token,
+        estimated_cost=estimated_cost,
+    )
+
+
+async def reserve_budgets_preflight(
+    db: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    gateway_key_id: uuid.UUID | None,
+    estimated_cost: Decimal,
+    now: datetime | None = None,
+    ip_address: str | None = None,
+    request_token: str | None = None,
+    lease_seconds: int | None = None,
+) -> BudgetReservationResult:
+    """Atomically check and reserve estimated spend across all applicable active budgets.
+
+    PostgreSQL uses row-level SELECT ... FOR UPDATE on locked Budget rows ordered by id.
+    The transaction commits before returning so locks are never held across provider calls.
+    """
+    if estimated_cost < Decimal("0"):
+        raise ValueError("estimated_cost cannot be negative")
+    quantized_cost = _to_decimal(estimated_cost)
+    ref_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
+    token = request_token or uuid.uuid4().hex
+    ttl = (
+        lease_seconds
+        if lease_seconds is not None
+        else max(1, settings.BUDGET_RESERVATION_LEASE_SECONDS)
+    )
+
+    if _is_postgresql(db):
+        return await _reserve_budgets_locked(
+            db,
+            user_id=user_id,
+            gateway_key_id=gateway_key_id,
+            estimated_cost=quantized_cost,
+            ref_now=ref_now,
+            ip_address=ip_address,
+            request_token=token,
+            lease_seconds=ttl,
+        )
+
+    # SQLite does not support SELECT ... FOR UPDATE; serialize per user in-process for tests.
+    async with _get_sqlite_user_lock(user_id):
+        return await _reserve_budgets_locked(
+            db,
+            user_id=user_id,
+            gateway_key_id=gateway_key_id,
+            estimated_cost=quantized_cost,
+            ref_now=ref_now,
+            ip_address=ip_address,
+            request_token=token,
+            lease_seconds=ttl,
+        )
+
+
+async def finalize_budget_reservations(
+    db: AsyncSession,
+    *,
+    reservation_ids: Sequence[uuid.UUID],
+    usage_log_id: uuid.UUID,
+    actual_cost: Decimal | None,
+    commit: bool = True,
+    now: datetime | None = None,
+) -> int:
+    """Finalize active reservations idempotently without overwriting terminal states."""
+    if not reservation_ids:
+        return 0
+    ref_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
+    actual_val = _to_decimal(actual_cost) if actual_cost is not None else None
+    result = await db.execute(
+        update(BudgetReservation)
+        .where(
+            BudgetReservation.id.in_(list(reservation_ids)),
+            BudgetReservation.status == "active",
+        )
+        .values(
+            status="finalized",
+            usage_log_id=usage_log_id,
+            actual_amount=actual_val,
+            finalized_at=ref_now,
+            updated_at=ref_now,
+        )
+    )
+    if commit:
+        await db.commit()
+    return int(result.rowcount or 0)  # type: ignore[attr-defined]
+
+
+async def release_budget_reservations(
+    db: AsyncSession,
+    *,
+    reservation_ids: Sequence[uuid.UUID],
+    reason: str,
+    commit: bool = True,
+    now: datetime | None = None,
+) -> int:
+    """Release active reservations idempotently without overwriting terminal states."""
+    if not reservation_ids:
+        return 0
+    ref_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
+    result = await db.execute(
+        update(BudgetReservation)
+        .where(
+            BudgetReservation.id.in_(list(reservation_ids)),
+            BudgetReservation.status == "active",
+        )
+        .values(
+            status="released",
+            release_reason=reason[:64],
+            released_at=ref_now,
+            updated_at=ref_now,
+        )
+    )
+    if commit:
+        await db.commit()
+    return int(result.rowcount or 0)  # type: ignore[attr-defined]
+
+
+async def expire_stale_budget_reservations(
+    db: AsyncSession,
+    *,
+    now: datetime | None = None,
+    commit: bool = True,
+) -> int:
+    """Mark all active reservations whose lease has expired as expired."""
+    ref_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
+    result = await db.execute(
+        update(BudgetReservation)
+        .where(
+            BudgetReservation.status == "active",
+            BudgetReservation.expires_at <= ref_now,
+        )
+        .values(
+            status="expired",
+            release_reason="lease_expired",
+            updated_at=ref_now,
+        )
+    )
+    if commit:
+        await db.commit()
+    return int(result.rowcount or 0)  # type: ignore[attr-defined]
