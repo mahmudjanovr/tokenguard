@@ -18,7 +18,7 @@ _API_CSP = "default-src 'none'; frame-ancestors 'none'"
 _DOCS_PATHS = ("/docs", "/redoc", "/openapi.json")
 _SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
-_CSRF_EXEMPT_SUFFIXES = ("/auth/login", "/auth/register")
+_CSRF_EXEMPT_SUFFIXES = ("/auth/login", "/auth/register", "/gateway/chat/completions")
 _REQUIRED_CSRF_HEADER = "X-Requested-With"
 _REQUIRED_CSRF_VALUE = "XMLHttpRequest"
 
