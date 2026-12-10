@@ -16,6 +16,11 @@ from app.modules.gateway.dependencies import (
     get_gateway_key_context,
     get_provider_http_client,
 )
+from app.modules.gateway.idempotency import (
+    IdempotencyConflictError,
+    IdempotencyReplayError,
+    InvalidIdempotencyKeyError,
+)
 from app.modules.gateway.proxy import NoActiveProviderCredentialError, execute_gateway_chat
 from app.modules.gateway.schemas import GatewayChatRequest, GatewayChatResponse
 from app.modules.providers.exceptions import ProviderError
@@ -55,6 +60,26 @@ async def gateway_chat_completions(
             ip_address=_client_ip(request),
             http_client=http_client,
         )
+    except InvalidIdempotencyKeyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    except IdempotencyConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=exc.detail,
+            headers={"X-Idempotency-Status": exc.idempotency_status},
+        ) from exc
+    except IdempotencyReplayError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail=exc.detail,
+            headers={
+                "Idempotency-Replayed": "true",
+                "X-Idempotency-Status": exc.idempotency_status,
+            },
+        ) from exc
     except RateLimitExceededError as exc:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,

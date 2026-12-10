@@ -1,7 +1,8 @@
-"""Central AI Gateway orchestration: rate limits, budgets, provider dispatch, and usage logging."""
+"""Central AI Gateway orchestration: idempotency, rate limits, budgets, dispatch, and usage."""
 
 import time
 import uuid
+from datetime import datetime
 
 import httpx
 from sqlalchemy import select
@@ -12,10 +13,21 @@ from app.core.security import decrypt_secret
 from app.db.models import ProviderCredential
 from app.modules.budgets.service import evaluate_budgets_preflight
 from app.modules.gateway.dependencies import GatewayAuthContext
+from app.modules.gateway.idempotency import (
+    acquire_idempotency_claim,
+    build_usage_log_idempotency_token,
+    complete_idempotency_record,
+    compute_gateway_request_hash,
+    fail_idempotency_record,
+    mark_idempotency_dispatched,
+    mark_idempotency_uncertain,
+    release_pre_dispatch_idempotency_record,
+    validate_idempotency_key,
+)
 from app.modules.gateway.schemas import GatewayChatRequest, GatewayChatResponse
 from app.modules.providers.adapters.registry import get_provider_adapter
 from app.modules.providers.base import ProviderChatRequest
-from app.modules.providers.exceptions import ProviderError
+from app.modules.providers.exceptions import ProviderError, ProviderTimeoutError
 from app.modules.providers.service import EncryptionConfigError
 from app.modules.rate_limits.service import (
     evaluate_rate_limits_preflight,
@@ -82,37 +94,72 @@ async def execute_gateway_chat(
     idempotency_key: str | None = None,
     ip_address: str | None = None,
     http_client: httpx.AsyncClient | None = None,
+    now: datetime | None = None,
 ) -> tuple[GatewayChatResponse, dict[str, str]]:
-    """Run pre-flight checks, forward chat request to provider, and persist usage telemetry."""
+    """Run idempotency and pre-flight checks, forward to provider, and persist usage telemetry."""
     user_id = auth_ctx.user.id
     gateway_key_id = auth_ctx.gateway_key.id
 
-    # 1. Pre-flight rate-limit enforcement (RPM + current TPM)
-    rl_result = await evaluate_rate_limits_preflight(
-        db,
-        cache,
-        user_id=user_id,
-        gateway_key_id=gateway_key_id,
-    )
+    # 0. Pre-dispatch idempotency claim or safe replay (scoped to gateway_key_id)
+    idem_record_id: uuid.UUID | None = None
+    if idempotency_key is not None:
+        validated_key = validate_idempotency_key(idempotency_key)
+        request_hash = compute_gateway_request_hash(payload)
+        claim = await acquire_idempotency_claim(
+            db,
+            user_id=user_id,
+            gateway_key_id=gateway_key_id,
+            idempotency_key=validated_key,
+            request_hash=request_hash,
+            now=now,
+        )
+        if claim.mode == "replay" and claim.replayed_response is not None:
+            return claim.replayed_response, {
+                "Idempotency-Replayed": "true",
+                "X-Idempotency-Status": "completed",
+            }
+        idem_record_id = claim.record_id
 
-    # 2. Pre-flight budget enforcement (hard-stop blocks; soft-alert emits warning header)
-    budget_result = await evaluate_budgets_preflight(
-        db,
-        user_id=user_id,
-        gateway_key_id=gateway_key_id,
-        ip_address=ip_address,
-    )
+    try:
+        # 1. Pre-flight rate-limit enforcement (RPM + current TPM)
+        rl_result = await evaluate_rate_limits_preflight(
+            db,
+            cache,
+            user_id=user_id,
+            gateway_key_id=gateway_key_id,
+        )
 
-    # 3. Resolve & decrypt active upstream provider credential strictly server-side
-    cred = await _resolve_provider_credential(
-        db,
-        user_id=user_id,
-        provider=payload.provider,
-        credential_id=payload.credential_id,
-    )
-    raw_api_key = _decrypt_credential_key(cred.encrypted_api_key)
+        # 2. Pre-flight budget enforcement (hard-stop blocks; soft-alert emits warning header)
+        budget_result = await evaluate_budgets_preflight(
+            db,
+            user_id=user_id,
+            gateway_key_id=gateway_key_id,
+            now=now,
+            ip_address=ip_address,
+        )
 
-    # 4. Dispatch normalized request to isolated provider adapter
+        # 3. Resolve & decrypt active upstream provider credential strictly server-side
+        cred = await _resolve_provider_credential(
+            db,
+            user_id=user_id,
+            provider=payload.provider,
+            credential_id=payload.credential_id,
+        )
+        cred_id = cred.id
+        raw_api_key = _decrypt_credential_key(cred.encrypted_api_key)
+
+        # Persist dispatch marker and close any open DB transaction BEFORE network call.
+        if idem_record_id is not None:
+            await mark_idempotency_dispatched(db, record_id=idem_record_id, now=now)
+        elif db.in_transaction():
+            await db.rollback()
+    except BaseException:
+        if idem_record_id is not None:
+            await db.rollback()
+            await release_pre_dispatch_idempotency_record(db, record_id=idem_record_id)
+        raise
+
+    # 4. Dispatch normalized request to isolated provider adapter (no DB transaction open)
     adapter = get_provider_adapter(payload.provider, client=http_client)
     provider_request = ProviderChatRequest(
         model=payload.model,
@@ -120,54 +167,155 @@ async def execute_gateway_chat(
         max_tokens=payload.max_tokens,
         temperature=payload.temperature,
     )
+    usage_idem_token = (
+        build_usage_log_idempotency_token(idem_record_id) if idem_record_id is not None else None
+    )
 
     started = time.perf_counter()
     try:
         provider_resp = await adapter.chat_completion(raw_api_key, provider_request)
-    except ProviderError as exc:
+    except ProviderTimeoutError as exc:
         latency_ms = max(0, int((time.perf_counter() - started) * 1000))
-        await record_usage(
+        error_log = await record_usage(
             db,
             UsageRecordInput(
                 user_id=user_id,
                 gateway_key_id=gateway_key_id,
-                provider_credential_id=cred.id,
+                provider_credential_id=cred_id,
                 provider=payload.provider,
                 model_name=payload.model,
-                idempotency_key=idempotency_key,
+                idempotency_key=usage_idem_token,
                 usage_source="missing",
                 request_status="error",
                 status_code=exc.status_code,
                 latency_ms=latency_ms,
+                created_at=now,
             ),
         )
+        if idem_record_id is not None:
+            await mark_idempotency_uncertain(
+                db,
+                record_id=idem_record_id,
+                usage_log_id=error_log.id,
+                error_detail=(
+                    "Upstream provider timed out; request outcome is uncertain and "
+                    "will not be automatically redispatched"
+                ),
+                now=now,
+            )
+        raise
+    except ProviderError as exc:
+        latency_ms = max(0, int((time.perf_counter() - started) * 1000))
+        error_log = await record_usage(
+            db,
+            UsageRecordInput(
+                user_id=user_id,
+                gateway_key_id=gateway_key_id,
+                provider_credential_id=cred_id,
+                provider=payload.provider,
+                model_name=payload.model,
+                idempotency_key=usage_idem_token,
+                usage_source="missing",
+                request_status="error",
+                status_code=exc.status_code,
+                latency_ms=latency_ms,
+                created_at=now,
+            ),
+        )
+        if idem_record_id is not None:
+            await fail_idempotency_record(
+                db,
+                record_id=idem_record_id,
+                status_code=exc.status_code,
+                error_detail=exc.message,
+                usage_log_id=error_log.id,
+                now=now,
+            )
+        raise
+    except BaseException:
+        if idem_record_id is not None:
+            try:
+                await db.rollback()
+                await mark_idempotency_uncertain(
+                    db,
+                    record_id=idem_record_id,
+                    error_detail=(
+                        "Request was interrupted after upstream provider dispatch; "
+                        "outcome is uncertain and will not be automatically redispatched"
+                    ),
+                    now=now,
+                )
+            except Exception:
+                pass
         raise
 
     latency_ms = max(0, int((time.perf_counter() - started) * 1000))
 
     # 5. Record usage & calculate exact Decimal cost (Anthropic input_tokens excludes cached)
     usage = provider_resp.usage
-    usage_log = await record_usage(
-        db,
-        UsageRecordInput(
-            user_id=user_id,
-            gateway_key_id=gateway_key_id,
-            provider_credential_id=cred.id,
-            provider=payload.provider,
-            model_name=provider_resp.model,
-            request_id=provider_resp.provider_request_id,
-            idempotency_key=idempotency_key,
-            input_tokens=usage.input_tokens,
-            output_tokens=usage.output_tokens,
-            cached_input_tokens=usage.cached_tokens,
-            total_tokens=usage.total_tokens,
-            usage_source=usage.source,
-            request_status="success",
-            status_code=200,
+    try:
+        usage_log = await record_usage(
+            db,
+            UsageRecordInput(
+                user_id=user_id,
+                gateway_key_id=gateway_key_id,
+                provider_credential_id=cred_id,
+                provider=payload.provider,
+                model_name=provider_resp.model,
+                request_id=provider_resp.provider_request_id,
+                idempotency_key=usage_idem_token,
+                input_tokens=usage.input_tokens,
+                output_tokens=usage.output_tokens,
+                cached_input_tokens=usage.cached_tokens,
+                total_tokens=usage.total_tokens,
+                usage_source=usage.source,
+                request_status="success",
+                status_code=200,
+                latency_ms=latency_ms,
+                input_includes_cached=(payload.provider != "anthropic"),
+                created_at=now,
+            ),
+        )
+
+        response_payload = GatewayChatResponse(
+            provider=provider_resp.provider,
+            model=provider_resp.model,
+            content=provider_resp.content,
+            finish_reason=provider_resp.finish_reason,
+            usage=usage,
+            usage_log_id=usage_log.id,
+            cost_amount=usage_log.cost_amount,
+            cost_status=usage_log.cost_status,
+            currency=usage_log.currency,
             latency_ms=latency_ms,
-            input_includes_cached=(payload.provider != "anthropic"),
-        ),
-    )
+            provider_request_id=provider_resp.provider_request_id,
+        )
+
+        if idem_record_id is not None:
+            await complete_idempotency_record(
+                db,
+                record_id=idem_record_id,
+                usage_log_id=usage_log.id,
+                response_payload=response_payload,
+                status_code=200,
+                now=now,
+            )
+    except BaseException:
+        if idem_record_id is not None:
+            try:
+                await db.rollback()
+                await mark_idempotency_uncertain(
+                    db,
+                    record_id=idem_record_id,
+                    error_detail=(
+                        "Provider succeeded but response finalization failed; "
+                        "outcome is uncertain and will not be automatically redispatched"
+                    ),
+                    now=now,
+                )
+            except Exception:
+                pass
+        raise
 
     # 6. Record actual tokens into TPM rate-limit windows
     reported_tokens = usage.total_tokens
@@ -186,6 +334,8 @@ async def execute_gateway_chat(
 
     # 7. Build telemetry & policy headers
     headers: dict[str, str] = {}
+    if idem_record_id is not None:
+        headers["X-Idempotency-Status"] = "completed"
     if rl_result.rpm_limit is not None and rl_result.rpm_remaining is not None:
         headers["X-RateLimit-Limit"] = str(rl_result.rpm_limit)
         headers["X-RateLimit-Remaining"] = str(rl_result.rpm_remaining)
@@ -197,17 +347,4 @@ async def execute_gateway_chat(
             for w in budget_result.warnings
         )
 
-    response_payload = GatewayChatResponse(
-        provider=provider_resp.provider,
-        model=provider_resp.model,
-        content=provider_resp.content,
-        finish_reason=provider_resp.finish_reason,
-        usage=usage,
-        usage_log_id=usage_log.id,
-        cost_amount=usage_log.cost_amount,
-        cost_status=usage_log.cost_status,
-        currency=usage_log.currency,
-        latency_ms=latency_ms,
-        provider_request_id=provider_resp.provider_request_id,
-    )
     return response_payload, headers

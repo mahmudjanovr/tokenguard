@@ -50,6 +50,10 @@ class Settings(BaseSettings):
     CACHE_BACKEND: Literal["redis", "memory"] = "redis"
     REDIS_URL: str = "redis://:tokenguard_redis_password@localhost:6379/0"
 
+    # Gateway idempotency
+    GATEWAY_IDEMPOTENCY_TTL_SECONDS: int = 86400
+    GATEWAY_IDEMPOTENCY_LEASE_SECONDS: int = 120
+
     @field_validator("BACKEND_CORS_ORIGINS", mode="before")
     @classmethod
     def parse_cors_origins(cls, value: str | list[str]) -> list[str]:
