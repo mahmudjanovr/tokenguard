@@ -416,7 +416,15 @@ class GatewayIdempotencyRecord(TimestampMixin, Base):
 
 
 class BudgetReservation(TimestampMixin, Base):
-    """Pre-dispatch atomic spend reservation preventing concurrent budget overruns."""
+    """Pre-dispatch atomic spend reservation preventing concurrent budget overruns.
+
+    Status lifecycle:
+    - active: reserved pre-dispatch or in-flight
+    - uncertain: post-dispatch ambiguous/crashed outcome; stays counted until reconciled
+    - finalized: settled against actual UsageLog spend
+    - released: freed after pre-dispatch failure, definite provider rejection, or operator no-charge
+    - expired: lease expired before dispatch (dispatched_at IS NULL)
+    """
 
     __tablename__ = "budget_reservations"
     __table_args__ = (
@@ -430,6 +438,12 @@ class BudgetReservation(TimestampMixin, Base):
         Index(
             "ix_budget_res_status_expires",
             "status",
+            "expires_at",
+        ),
+        Index(
+            "ix_budget_res_status_dispatched_expires",
+            "status",
+            "dispatched_at",
             "expires_at",
         ),
     )
@@ -465,8 +479,10 @@ class BudgetReservation(TimestampMixin, Base):
         nullable=True,
     )
     release_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    dispatched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     finalized_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reconciled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
