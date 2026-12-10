@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from weakref import WeakValueDictionary
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -529,15 +529,20 @@ async def get_budget_reserved_spend(
     *,
     now: datetime | None = None,
 ) -> Decimal:
-    """Return exact Decimal sum of unexpired active reservations for a budget's current period."""
+    """Return exact Decimal sum of unexpired active and unresolved uncertain reservations."""
     ref_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
     period_start = get_period_start_utc(budget.period, ref_now)
     raw_sum = await db.scalar(
         select(func.sum(BudgetReservation.reserved_amount)).where(
             BudgetReservation.budget_id == budget.id,
             BudgetReservation.period_start == period_start,
-            BudgetReservation.status == "active",
-            BudgetReservation.expires_at > ref_now,
+            or_(
+                and_(
+                    BudgetReservation.status == "active",
+                    BudgetReservation.expires_at > ref_now,
+                ),
+                BudgetReservation.status == "uncertain",
+            ),
         )
     )
     return _to_decimal(raw_sum)
@@ -591,18 +596,34 @@ async def _reserve_budgets_locked(
     for budget in budgets:
         period_start = get_period_start_utc(budget.period, ref_now)
 
-        # Explicitly expire stale reservations for this budget period before summing.
+        # Expire ONLY provably un-dispatched stale reservations; dispatched leases become uncertain.
         await db.execute(
             update(BudgetReservation)
             .where(
                 BudgetReservation.budget_id == budget.id,
                 BudgetReservation.period_start == period_start,
                 BudgetReservation.status == "active",
+                BudgetReservation.dispatched_at.is_(None),
                 BudgetReservation.expires_at <= ref_now,
             )
             .values(
                 status="expired",
                 release_reason="lease_expired",
+                updated_at=ref_now,
+            )
+        )
+        await db.execute(
+            update(BudgetReservation)
+            .where(
+                BudgetReservation.budget_id == budget.id,
+                BudgetReservation.period_start == period_start,
+                BudgetReservation.status == "active",
+                BudgetReservation.dispatched_at.is_not(None),
+                BudgetReservation.expires_at <= ref_now,
+            )
+            .values(
+                status="uncertain",
+                release_reason="dispatched_lease_expired",
                 updated_at=ref_now,
             )
         )
@@ -820,18 +841,80 @@ async def release_budget_reservations(
     return int(result.rowcount or 0)  # type: ignore[attr-defined]
 
 
-async def expire_stale_budget_reservations(
+async def mark_budget_reservations_dispatched(
     db: AsyncSession,
     *,
-    now: datetime | None = None,
+    reservation_ids: Sequence[uuid.UUID],
     commit: bool = True,
+    now: datetime | None = None,
 ) -> int:
-    """Mark all active reservations whose lease has expired as expired."""
+    """Persist dispatched_at on active reservations before upstream provider network I/O."""
+    if not reservation_ids:
+        return 0
     ref_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
     result = await db.execute(
         update(BudgetReservation)
         .where(
+            BudgetReservation.id.in_(list(reservation_ids)),
             BudgetReservation.status == "active",
+            BudgetReservation.dispatched_at.is_(None),
+        )
+        .values(
+            dispatched_at=ref_now,
+            updated_at=ref_now,
+        )
+    )
+    if commit:
+        await db.commit()
+    return int(result.rowcount or 0)  # type: ignore[attr-defined]
+
+
+async def mark_budget_reservations_uncertain(
+    db: AsyncSession,
+    *,
+    reservation_ids: Sequence[uuid.UUID],
+    reason: str,
+    commit: bool = True,
+    now: datetime | None = None,
+) -> int:
+    """Transition active reservations to uncertain so reserved capacity remains held."""
+    if not reservation_ids:
+        return 0
+    ref_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
+    result = await db.execute(
+        update(BudgetReservation)
+        .where(
+            BudgetReservation.id.in_(list(reservation_ids)),
+            BudgetReservation.status == "active",
+        )
+        .values(
+            status="uncertain",
+            release_reason=reason[:64],
+            updated_at=ref_now,
+        )
+    )
+    if commit:
+        await db.commit()
+    return int(result.rowcount or 0)  # type: ignore[attr-defined]
+
+
+async def reconcile_stale_budget_reservations(
+    db: AsyncSession,
+    *,
+    now: datetime | None = None,
+    commit: bool = True,
+) -> tuple[int, int]:
+    """Expire un-dispatched stale reservations and mark dispatched stale leases uncertain.
+
+    Returns (expired_pre_dispatch_count, marked_uncertain_post_dispatch_count).
+    Never automatically expires or releases reservations that have dispatched_at IS NOT NULL.
+    """
+    ref_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
+    expired_res = await db.execute(
+        update(BudgetReservation)
+        .where(
+            BudgetReservation.status == "active",
+            BudgetReservation.dispatched_at.is_(None),
             BudgetReservation.expires_at <= ref_now,
         )
         .values(
@@ -840,6 +923,33 @@ async def expire_stale_budget_reservations(
             updated_at=ref_now,
         )
     )
+    uncertain_res = await db.execute(
+        update(BudgetReservation)
+        .where(
+            BudgetReservation.status == "active",
+            BudgetReservation.dispatched_at.is_not(None),
+            BudgetReservation.expires_at <= ref_now,
+        )
+        .values(
+            status="uncertain",
+            release_reason="dispatched_lease_expired",
+            updated_at=ref_now,
+        )
+    )
     if commit:
         await db.commit()
-    return int(result.rowcount or 0)  # type: ignore[attr-defined]
+    return (
+        int(expired_res.rowcount or 0),  # type: ignore[attr-defined]
+        int(uncertain_res.rowcount or 0),  # type: ignore[attr-defined]
+    )
+
+
+async def expire_stale_budget_reservations(
+    db: AsyncSession,
+    *,
+    now: datetime | None = None,
+    commit: bool = True,
+) -> int:
+    """Expire un-dispatched stale reservations (and preserve dispatched ones as uncertain)."""
+    expired_count, _ = await reconcile_stale_budget_reservations(db, now=now, commit=commit)
+    return expired_count

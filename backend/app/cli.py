@@ -192,10 +192,11 @@ async def _run_cli(args: argparse.Namespace) -> int:
                 report = await reconcile_interrupted_gateway_state(db)
                 print(
                     "Gateway reconciliation complete: "
-                    f"uncertain={report.idempotency_marked_uncertain}, "
+                    f"uncertain_idempotency={report.idempotency_marked_uncertain}, "
                     f"abandoned_pre_dispatch={report.idempotency_deleted_abandoned_pre_dispatch}, "
                     f"expired_idempotency={report.idempotency_deleted_expired}, "
-                    f"expired_reservations={report.budget_reservations_expired}."
+                    f"expired_reservations={report.budget_reservations_expired}, "
+                    f"uncertain_reservations={report.budget_reservations_marked_uncertain}."
                 )
                 return 0
     finally:

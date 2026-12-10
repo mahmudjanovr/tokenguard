@@ -259,6 +259,7 @@ async def mark_idempotency_dispatched(
     db: AsyncSession,
     *,
     record_id: uuid.UUID,
+    commit: bool = True,
     now: datetime | None = None,
 ) -> None:
     """Persist dispatch timestamp before calling the upstream provider and close transaction."""
@@ -271,7 +272,8 @@ async def mark_idempotency_dispatched(
         )
         .values(dispatched_at=ref_now, updated_at=ref_now)
     )
-    await db.commit()
+    if commit:
+        await db.commit()
 
 
 async def release_pre_dispatch_idempotency_record(

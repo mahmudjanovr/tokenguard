@@ -16,6 +16,7 @@ from app.db.models import ProviderCredential
 from app.modules.budgets.service import (
     estimate_request_cost,
     finalize_budget_reservations,
+    mark_budget_reservations_dispatched,
     release_budget_reservations,
     reserve_budgets_preflight,
 )
@@ -176,9 +177,23 @@ async def execute_gateway_chat(
         cred_id = cred.id
         raw_api_key = _decrypt_credential_key(cred.encrypted_api_key)
 
-        # Persist dispatch marker and close any open DB transaction BEFORE network call.
+        # Atomically persist dispatch markers and close DB transaction BEFORE network call.
         if idem_record_id is not None:
-            await mark_idempotency_dispatched(db, record_id=idem_record_id, now=now)
+            await mark_idempotency_dispatched(
+                db,
+                record_id=idem_record_id,
+                commit=False,
+                now=now,
+            )
+        if reservation_ids:
+            await mark_budget_reservations_dispatched(
+                db,
+                reservation_ids=reservation_ids,
+                commit=False,
+                now=now,
+            )
+        if idem_record_id is not None or reservation_ids:
+            await db.commit()
         elif db.in_transaction():
             await db.rollback()
     except BaseException:
