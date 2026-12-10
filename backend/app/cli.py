@@ -13,6 +13,7 @@ import os
 import re
 import sys
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +25,10 @@ from app.core.database import AsyncSessionLocal, engine
 from app.core.security import hash_password
 from app.db.models import User
 from app.modules.audit.service import record_audit_event
-from app.modules.gateway.recovery import reconcile_interrupted_gateway_state
+from app.modules.gateway.recovery import (
+    reconcile_interrupted_gateway_state,
+    reconcile_uncertain_request,
+)
 from app.modules.pricing.schemas import ModelPricingCreateRequest
 from app.modules.pricing.service import (
     DuplicatePricingError,
@@ -199,6 +203,33 @@ async def _run_cli(args: argparse.Namespace) -> int:
                     f"uncertain_reservations={report.budget_reservations_marked_uncertain}."
                 )
                 return 0
+
+            if args.command == "reconcile-uncertain":
+                parsed_cost: Decimal | None = None
+                if args.actual_cost is not None:
+                    try:
+                        parsed_cost = Decimal(args.actual_cost)
+                    except InvalidOperation as exc:
+                        raise ValueError("actual-cost must be a valid decimal number") from exc
+                op_result = await reconcile_uncertain_request(
+                    db,
+                    request_token=args.request_token,
+                    outcome=args.outcome,
+                    actual_cost=parsed_cost,
+                    currency=args.currency,
+                    provider=args.provider,
+                    model_name=args.model,
+                    reason=args.reason,
+                )
+                status_note = "already_reconciled" if op_result.already_reconciled else "updated"
+                print(
+                    f"Uncertain request reconciliation ({status_note}): "
+                    f"token={op_result.request_token}, outcome={op_result.outcome}, "
+                    f"reservations_updated={op_result.updated_reservations}, "
+                    f"usage_log_id={op_result.usage_log_id}, "
+                    f"actual_cost={op_result.actual_cost}."
+                )
+                return 0
     finally:
         await engine.dispose()
     return 1
@@ -228,7 +259,36 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser(
         "reconcile-gateway",
-        help="Reconcile abandoned gateway idempotency leases and expired budget reservations",
+        help="Reconcile abandoned gateway idempotency leases and stale budget reservations",
+    )
+
+    p_rec = sub.add_parser(
+        "reconcile-uncertain",
+        help="Apply an explicit operator decision (finalized or released) to an uncertain request",
+    )
+    p_rec.add_argument(
+        "--request-token",
+        required=True,
+        help="BudgetReservation request_token identifying the uncertain gateway request",
+    )
+    p_rec.add_argument(
+        "--outcome",
+        required=True,
+        choices=("finalized", "released"),
+        help="Confirmed provider outcome: 'finalized' (charged) or 'released' (no charge)",
+    )
+    p_rec.add_argument(
+        "--actual-cost",
+        default=None,
+        help="Confirmed Decimal cost charged by provider (required for --outcome finalized)",
+    )
+    p_rec.add_argument("--currency", default="USD", help="3-letter ISO currency code (default USD)")
+    p_rec.add_argument("--provider", default=None, help="Optional provider name for UsageLog")
+    p_rec.add_argument("--model", default=None, help="Optional model name for UsageLog")
+    p_rec.add_argument(
+        "--reason",
+        default="operator_reconciled",
+        help="Short audit reason recorded on the reservation",
     )
     return parser
 

@@ -541,11 +541,18 @@ async def test_idempotency_provider_error_timeout_cancellation_and_recovery(
         assert reclaimed_resp.content == "Recovered ok"
         assert calls == 4
 
-        # 5. Expiration & cleanup past TTL allows fresh reuse of old key
+        # 5. Expiration & cleanup past TTL deletes resolved records while preserving 'uncertain'
         after_ttl = t0 + timedelta(hours=25)
         async with factory() as db:
             counts = await cleanup_expired_idempotency_records(db, now=after_ttl)
-        assert counts["deleted_expired"] >= 3
+            uncertain_still_present = await db.scalar(
+                select(GatewayIdempotencyRecord).where(
+                    GatewayIdempotencyRecord.idempotency_key == "timeout-key-1"
+                )
+            )
+        assert counts["deleted_expired"] == 2
+        assert uncertain_still_present is not None
+        assert uncertain_still_present.status == "uncertain"
 
         async with factory() as db:
             reused_resp, _ = await execute_gateway_chat(

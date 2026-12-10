@@ -18,6 +18,7 @@ from app.modules.gateway.schemas import GatewayChatRequest, GatewayChatResponse
 
 _IDEMPOTENCY_KEY_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
 _MAX_CLAIM_ATTEMPTS = 3
+_RESOLVED_TERMINAL_STATUSES = ("completed", "failed", "reconciled")
 
 
 class InvalidIdempotencyKeyError(ValueError):
@@ -160,8 +161,9 @@ async def acquire_idempotency_claim(
         existing_expires_at = _ensure_utc(existing.expires_at)
         existing_lease_expires_at = _ensure_utc(existing.lease_expires_at)
 
-        # If a terminal record has exceeded its retention TTL, remove it and reclaim cleanly.
-        if existing_expires_at <= ref_now and existing.status != "processing":
+        # If a resolved terminal record has exceeded its retention TTL, remove it and reclaim.
+        # Unresolved 'uncertain' records are NEVER deleted by ordinary TTL cleanup.
+        if existing_expires_at <= ref_now and existing.status in _RESOLVED_TERMINAL_STATUSES:
             await db.delete(existing)
             await db.commit()
             continue
@@ -201,6 +203,19 @@ async def acquire_idempotency_claim(
                 status_code=err_code,
                 detail=err_detail,
                 idempotency_status="failed",
+            )
+
+        if existing.status == "reconciled":
+            err_detail = (
+                existing.error_detail
+                or "Previous request with this Idempotency-Key was manually reconciled "
+                "and will not be redispatched; use a new Idempotency-Key"
+            )
+            await db.rollback()
+            raise IdempotencyConflictError(
+                reason="uncertain",
+                idempotency_status="reconciled",
+                detail=err_detail,
             )
 
         if existing.status == "uncertain":
@@ -421,7 +436,7 @@ async def cleanup_expired_idempotency_records(
 
     expired_res = await db.execute(
         delete(GatewayIdempotencyRecord).where(
-            GatewayIdempotencyRecord.status != "processing",
+            GatewayIdempotencyRecord.status.in_(("completed", "failed", "reconciled")),
             GatewayIdempotencyRecord.expires_at <= ref_now,
         )
     )
