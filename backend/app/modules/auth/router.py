@@ -2,13 +2,14 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import create_access_token
 from app.db.models import User
-from app.modules.auth.dependencies import get_current_user
+from app.modules.auth.dependencies import SESSION_COOKIE_NAME, get_current_user
 from app.modules.auth.schemas import (
     TokenResponse,
     UserLoginRequest,
@@ -53,14 +54,15 @@ async def register(
 @router.post(
     "/login",
     response_model=TokenResponse,
-    summary="Authenticate and issue a Bearer access token",
+    summary="Authenticate and issue a Bearer access token and HttpOnly session cookie",
 )
 async def login(
     payload: UserLoginRequest,
     request: Request,
+    response: Response,
     db: Annotated[AsyncSession, Depends(get_db)],
 ) -> TokenResponse:
-    """Verify credentials and return a signed JWT access token."""
+    """Verify credentials, set an HttpOnly session cookie, and return a signed JWT."""
     try:
         user = await authenticate_user(
             db,
@@ -76,7 +78,34 @@ async def login(
         ) from exc
 
     token = create_access_token(subject=str(user.id))
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        max_age=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+        httponly=True,
+        secure=settings.APP_ENV == "production",
+        samesite="lax",
+        path="/",
+    )
     return TokenResponse(access_token=token)
+
+
+@router.post(
+    "/logout",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Clear the HttpOnly session cookie",
+)
+async def logout() -> Response:
+    """Log out the current browser session by clearing the HttpOnly session cookie."""
+    resp = Response(status_code=status.HTTP_204_NO_CONTENT)
+    resp.delete_cookie(
+        key=SESSION_COOKIE_NAME,
+        path="/",
+        httponly=True,
+        secure=settings.APP_ENV == "production",
+        samesite="lax",
+    )
+    return resp
 
 
 @router.get(

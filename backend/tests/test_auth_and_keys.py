@@ -87,7 +87,8 @@ async def test_auth_gateway_keys_and_audit_flow(tmp_path: Path) -> None:
             token = login.json()["access_token"]
             headers = {"Authorization": f"Bearer {token}"}
 
-            # 5. /me requires valid token
+            # 5. /me requires valid token (after clearing session cookie)
+            client.cookies.clear()
             assert client.get("/api/v1/auth/me").status_code == 401
             assert client.get(
                 "/api/v1/auth/me",
@@ -188,3 +189,54 @@ async def test_auth_gateway_keys_and_audit_flow(tmp_path: Path) -> None:
     finally:
         app.dependency_overrides.clear()
         await engine.dispose()
+
+
+async def test_httponly_cookie_session_and_logout(tmp_path: Path) -> None:
+    """Verify /auth/login sets an HttpOnly cookie, /auth/me accepts it, and /auth/logout clears."""
+    db_file = tmp_path / "cookie_auth_test.db"
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{db_file}",
+        connect_args={"check_same_thread": False},
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    session_factory = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
+
+    async def override_get_db() -> AsyncGenerator[AsyncSession, None]:
+        async with session_factory() as session:
+            yield session
+
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        with TestClient(app) as client:
+            reg = client.post(
+                "/api/v1/auth/register",
+                json={"email": "cookie@tokenguard.io", "password": "VerySecurePassword123!"},
+            )
+            assert reg.status_code == 201
+            assert reg.json()["is_admin"] is False
+
+            login = client.post(
+                "/api/v1/auth/login",
+                json={"email": "cookie@tokenguard.io", "password": "VerySecurePassword123!"},
+            )
+            assert login.status_code == 200
+            set_cookie = login.headers.get("set-cookie", "")
+            assert "tg_access_token=" in set_cookie
+            assert "HttpOnly" in set_cookie
+
+            # Authenticated via HttpOnly cookie without Authorization header
+            me = client.get("/api/v1/auth/me")
+            assert me.status_code == 200
+            assert me.json()["email"] == "cookie@tokenguard.io"
+            assert me.json()["is_admin"] is False
+
+            # Logout clears the cookie and subsequent /auth/me returns 401
+            logout_resp = client.post("/api/v1/auth/logout")
+            assert logout_resp.status_code == 204
+            assert client.get("/api/v1/auth/me").status_code == 401
+    finally:
+        app.dependency_overrides.clear()
+        await engine.dispose()
+
