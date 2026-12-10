@@ -1,0 +1,35 @@
+[
+  {
+    "provider": "openai",
+    "model_name": "gpt-4o-mini",
+    "input_cost_per_million": "0.15000000",
+    "output_cost_per_million": "0.60000000",
+    "cached_input_cost_per_million": "0.07500000",
+    "currency": "USD",
+    "pricing_unit": "per_1m_tokens",
+    "effective_from": "2026-01-01T00:00:00Z",
+    "source_url": "https://openai.com/api/pricing/"
+  },
+  {
+    "provider": "anthropic",
+    "model_name": "claude-3-5-sonnet-20241022",
+    "input_cost_per_million": "3.00000000",
+    "output_cost_per_million": "15.00000000",
+    "cached_input_cost_per_million": "0.30000000",
+    "currency": "USD",
+    "pricing_unit": "per_1m_tokens",
+    "effective_from": "2026-01-01T00:00:00Z",
+    "source_url": "https://www.anthropic.com/pricing"
+  },
+  {
+    "provider": "gemini",
+    "model_name": "gemini-2.0-flash",
+    "input_cost_per_million": "0.10000000",
+    "output_cost_per_million": "0.40000000",
+    "cached_input_cost_per_million": "0.02500000",
+    "currency": "USD",
+    "pricing_unit": "per_1m_tokens",
+    "effective_from": "2026-01-01T00:00:00Z",
+    "source_url": "https://ai.google.dev/gemini-api/docs/pricing"
+  }
+]
